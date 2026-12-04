@@ -1,11 +1,12 @@
 //! The eframe application shell: window, fonts, light theme, the five mode
-//! buttons, the event pump, the close path and the coordinate section with
-//! its click-capture flow.
+//! buttons, the event pump, the close path, the keys-in-cycle grid with its
+//! run lock and per-toggle persistence, and the coordinate section with its
+//! click-capture flow.
 //!
 //! UI parity with the Electron renderer (`index.html`): language selector
 //! top-right, heading, three rows of green start buttons, the status line,
-//! the escape hint and the "Cursor Movement by Coordinates" section. The keys
-//! grid arrives in Task 14.
+//! the escape hint, the "Keys in cycle" section and the "Cursor Movement by
+//! Coordinates" section.
 
 use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
@@ -13,7 +14,7 @@ use std::time::Duration;
 use eframe::egui;
 use egui::{
     style::WidgetVisuals, vec2, Color32, ComboBox, Context, CornerRadius, FontData,
-    FontDefinitions, FontFamily, FontId, Frame, Margin, RichText, ScrollArea, Shadow, Stroke,
+    FontDefinitions, FontFamily, FontId, Frame, Grid, Margin, RichText, ScrollArea, Shadow, Stroke,
     TextEdit, TextStyle, Vec2, ViewportCommand,
 };
 
@@ -23,6 +24,7 @@ use crate::coords::{
 };
 use crate::i18n::{t, Key, Language, ALL_LANGUAGES};
 use crate::input::release_all_keys;
+use crate::keys::{key_groups, key_name, ALL_KEYS};
 use crate::log::log;
 use crate::runner::{AppEvent, Mode, Runner};
 use crate::settings::{self, Config};
@@ -35,7 +37,9 @@ const BG: Color32 = Color32::from_rgb(0xf0, 0xf0, 0xf0);
 const HEADING: Color32 = Color32::from_rgb(0x33, 0x33, 0x33);
 /// Status line color (`#status { color: #666 }`).
 const STATUS: Color32 = Color32::from_rgb(0x66, 0x66, 0x66);
-/// Escape hint color (`.escape-hint { color: #888 }`).
+/// `#888` text: the escape hint (`.escape-hint`), also the keys hint
+/// (`.keys-hint`), the group labels (`.keys-group-label`) and the label color
+/// of an off key button (`button.key-btn.off`).
 const HINT: Color32 = Color32::from_rgb(0x88, 0x88, 0x88);
 /// Start buttons (`button { background: #4caf50 }`).
 const GREEN: Color32 = Color32::from_rgb(0x4c, 0xaf, 0x50);
@@ -43,10 +47,10 @@ const GREEN: Color32 = Color32::from_rgb(0x4c, 0xaf, 0x50);
 const GREEN_DARK: Color32 = Color32::from_rgb(0x45, 0xa0, 0x49);
 /// Disabled button (`button:disabled { background: #ccc }`).
 const DISABLED: Color32 = Color32::from_rgb(0xcc, 0xcc, 0xcc);
-/// Accent color (`.add-coord-btn`) — the class exists in the renderer CSS,
-/// but no element uses it, so there is no live call site yet.
-#[allow(dead_code)]
+/// "Keys in cycle" Show/Hide button (`.keys-toggle-btn`, index.html:183-188).
 const BLUE: Color32 = Color32::from_rgb(0x21, 0x96, 0xf3);
+/// `.keys-toggle-btn:hover` (index.html:189-191).
+const BLUE_DARK: Color32 = Color32::from_rgb(0x19, 0x76, 0xd2);
 /// "Add point by clicking" / "Change position" (`.select-coord-btn`,
 /// index.html:675).
 const ORANGE: Color32 = Color32::from_rgb(0xff, 0x98, 0x00);
@@ -85,6 +89,34 @@ const SECTION_PADDING: i8 = 20;
 const SECTION_MARGIN_TOP: i8 = 30;
 /// `.coordinates-list { max-height: 200px }` — the scroll box cap.
 const LIST_MAX_HEIGHT: f32 = 200.0;
+
+/// `.keys-section { max-width: 720px; width: 100% }` — the card fills the
+/// window up to 720px (the flex column's flex items are width:auto, but this
+/// one carries the width).
+const KEYS_SECTION_MAX_WIDTH: f32 = 720.0;
+/// `.keys-section { margin-top: 20px }` — later rule, overrides
+/// `.coordinate-section`'s 30px (the card carries BOTH classes,
+/// index.html:301).
+const KEYS_SECTION_MARGIN_TOP: i8 = 20;
+/// `.keys-hint { margin-top: 5px }`.
+const KEYS_HINT_MARGIN: f32 = 5.0;
+/// `.keys-all-off { margin-top: 10px }`.
+const KEYS_ALL_OFF_MARGIN: f32 = 10.0;
+/// `.keys-grid-container { margin-top: 15px }`.
+const KEYS_GRID_CONTAINER_MARGIN: f32 = 15.0;
+/// `.keys-grid-container { max-height: 260px }` — the scroll cap.
+const KEYS_GRID_MAX_HEIGHT: f32 = 260.0;
+/// `.keys-grid { gap: 4px }` — column and row gap.
+const KEY_GRID_GAP: f32 = 4.0;
+/// `.keys-grid { grid-template-columns: repeat(auto-fill, minmax(44px, 1fr)) }`
+/// — the 44px column minimum.
+const KEY_BTN_MIN: f32 = 44.0;
+/// `.keys-group { margin-bottom: 10px }` — `last-child` drops it, so this is
+/// only the between-groups spacing.
+const KEY_GROUP_MARGIN: f32 = 10.0;
+/// `button.key-btn:disabled { opacity: 0.55 }` — the locked-grid dim factor
+/// ("keep the on/off colors, just dim", index.html:232-238).
+const KEY_LOCKED_ALPHA: f32 = 0.55;
 
 // ── Section palette (renderer CSS) ──────────────────────────────────────────
 
@@ -240,6 +272,72 @@ fn text_input(
     .inner
 }
 
+/// CSS `opacity` fade (the locked key grid, `button.key-btn:disabled
+/// { opacity: 0.55 }`): egui stores premultiplied RGBA, so scaling every
+/// channel by `alpha` is exactly the alpha blend over the panel behind it.
+fn faded(color: Color32, alpha: f32) -> Color32 {
+    let scale = |channel: u8| (channel as f32 * alpha).round() as u8;
+    Color32::from_rgba_premultiplied(
+        scale(color.r()),
+        scale(color.g()),
+        scale(color.b()),
+        scale(color.a()),
+    )
+}
+
+/// One key toggle in the grid (`button.key-btn` / `.off` / `:disabled`,
+/// index.html:216-247): on is solid green with a white 12px label (hover
+/// darker green), off is grey with a struck-through #888 label (hover stays
+/// grey), locked is the same on/off colors dimmed to 55% opacity — the CSS
+/// comment is explicit about keeping the colors. `width` is the resolved
+/// `minmax(44px, 1fr)` column width (see [`ClickerApp::keys_section`]).
+fn key_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    on: bool,
+    enabled: bool,
+    width: f32,
+) -> egui::Response {
+    let (fill, hover, text) = match (on, enabled) {
+        // button.key-btn / :hover.
+        (true, true) => (GREEN, GREEN_DARK, Color32::WHITE),
+        // button.key-btn:disabled — green at 55% (hover keeps it).
+        (true, false) => {
+            let green = faded(GREEN, KEY_LOCKED_ALPHA);
+            let white = faded(Color32::WHITE, KEY_LOCKED_ALPHA);
+            (green, green, white)
+        }
+        // button.key-btn.off / .off:hover — grey stays grey on hover.
+        (false, true) => (DISABLED, DISABLED, HINT),
+        // button.key-btn.off:disabled — grey at 55% (hover keeps it).
+        (false, false) => {
+            let grey = faded(DISABLED, KEY_LOCKED_ALPHA);
+            let label = faded(HINT, KEY_LOCKED_ALPHA);
+            (grey, grey, label)
+        }
+    };
+    let mut text = RichText::new(label).size(12.0).color(text);
+    if !on {
+        // button.key-btn.off { text-decoration: line-through }.
+        text = text.strikethrough();
+    }
+    let button = egui::Button::new(text)
+        .corner_radius(CornerRadius::same(5)) // base button radius
+        .min_size(vec2(width, 0.0));
+    ui.scope(|ui| {
+        let widgets = &mut ui.style_mut().visuals.widgets;
+        tint(&mut widgets.inactive, fill);
+        tint(&mut widgets.hovered, hover);
+        tint(&mut widgets.active, fill);
+        // add_enabled(false) hands the widget the noninteractive visuals —
+        // that is `button.key-btn:disabled` (see green_button).
+        tint(&mut widgets.noninteractive, fill);
+        ui.style_mut().spacing.button_padding = vec2(2.0_f32, 6.0_f32); // padding: 6px 2px
+        ui.add_enabled(enabled, button)
+    })
+    .inner
+}
+
 // ── App state ───────────────────────────────────────────────────────────────
 
 /// The UI state and the runner handle. Constructed in [`run`], driven by the
@@ -258,9 +356,19 @@ pub struct ClickerApp {
     status_suffix: String,
     /// Shown only while an unlimited (or mover) run is live.
     escape_hint: bool,
-    /// VK codes excluded from the hybrid cycle (persisted; the toggle grid
-    /// arrives in Task 14 — until then this only feeds `runner.start`).
+    /// VK codes excluded from the hybrid cycle (persisted; the keys grid
+    /// toggles it, and every toggle is saved — `saveExcludedKeys` parity).
     excluded: Vec<u8>,
+    /// The keys grid container's user-driven visibility (`#keysGridContainer`
+    /// starts `hidden`, index.html:313; the Show/Hide button toggles it).
+    keys_grid_open: bool,
+    /// Expansion state captured when a run starts (`keysGridWasOpen`,
+    /// index.html:853): `setKeysLocked(true)` stores it and hides the
+    /// container, unlock restores it. Captured in [`ClickerApp::mode_button`]
+    /// — the exact `disableAllButtons()` call site — never per frame: the
+    /// Show/Hide button is disabled while locked, so `keys_grid_open` cannot
+    /// drift away from the capture during a run.
+    keys_grid_was_open: bool,
     /// Captured move points. The Moving button is enabled exactly when this
     /// is non-empty (`updateMovingBtnState` parity, index.html:657 — egui
     /// re-evaluates it every frame, so no explicit re-render step is needed).
@@ -353,6 +461,13 @@ impl ClickerApp {
             .start(mode, to_payload(&self.coordinates), Some(&self.excluded))
             .is_ok()
         {
+            // setKeysLocked(true) parity: the JS captures keysGridWasOpen in
+            // the start click handler via disableAllButtons()
+            // (index.html:876/859), not per frame. This is the same edge:
+            // start() only succeeds on the idle→busy transition, and the
+            // busy grid's visibility derives from this capture until the
+            // final event releases the lock.
+            self.keys_grid_was_open = self.keys_grid_open;
             self.status_key = Self::running_status_key(mode);
             self.status_suffix = String::new();
             self.escape_hint = Self::shows_escape_hint(mode);
@@ -649,6 +764,216 @@ impl ClickerApp {
             });
     }
 
+    /// The "Keys in cycle" section (index.html:301-339 — the card carries
+    /// BOTH the `coordinate-section` and `keys-section` classes, so it is the
+    /// same white rounded card with `margin-top: 20px`, `width: 100%`,
+    /// `max-width: 720px`) plus the `setKeysLocked`/`renderKeysGrid` logic
+    /// (index.html:789-868): a Show/Hide toggle, the on/total counter, the
+    /// all-off warning and six groups of click-to-toggle key buttons, each
+    /// toggle persisted immediately. While a run is live the whole grid is
+    /// locked (buttons disabled) and the container hides, restoring its
+    /// pre-run visibility afterwards.
+    fn keys_section(&mut self, ui: &mut egui::Ui) {
+        // setKeysLocked parity is derived per frame: `locked` IS is_busy()
+        // (the runner slot — a pending capture does not lock the grid, exactly
+        // like the JS, whose setKeysLocked is only driven by the start
+        // buttons). Effective container visibility: the user's toggle while
+        // idle, the pre-run capture while busy.
+        let locked = self.runner.is_busy();
+        let visible = if locked {
+            self.keys_grid_was_open
+        } else {
+            self.keys_grid_open
+        };
+        let lang = self.lang;
+        let all_count = ALL_KEYS.len();
+        // updateKeysCount: the number of keys the hybrid mode WILL press,
+        // "on/86". The all-off warning shows when nothing is left.
+        let on_count = all_count - self.excluded.len();
+        let all_off = self.excluded.len() == all_count;
+        // The drawing pass reads state only; toggles are collected and
+        // applied after (immediate-mode borrow dance, same as coords_section).
+        let excluded = self.excluded.clone();
+        let groups = key_groups();
+        let group_count = groups.len();
+
+        let mut toggle_clicked = false;
+        let mut toggled = None;
+
+        // .keys-section width: min(100%, 720px) — allocate exactly that so
+        // the card and its grids size against 720px on a maximized window.
+        let width = ui.available_width().min(KEYS_SECTION_MAX_WIDTH);
+        ui.allocate_ui(vec2(width, 0.0), |ui| {
+            // .coordinate-section card (shared class): padding 20px, white,
+            // 8px corners, soft shadow — with .keys-section's margin-top 20px.
+            Frame::new()
+                .outer_margin(Margin::symmetric(0, KEYS_SECTION_MARGIN_TOP))
+                .inner_margin(Margin::same(SECTION_PADDING))
+                .corner_radius(CornerRadius::same(8))
+                .fill(Color32::WHITE)
+                .shadow(Shadow {
+                    offset: [0, 2],
+                    blur: 4,
+                    spread: 0,
+                    color: SECTION_SHADOW,
+                })
+                .show(ui, |ui| {
+                    // .keys-header: flex row, gap 10px, 18px #333.
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(t(lang, Key::KeysInCycle))
+                                .size(18.0)
+                                .color(HEADING),
+                        );
+                        ui.add_space(BUTTON_GAP);
+                        // #keysCount — bold (`.keys-count`).
+                        ui.label(
+                            RichText::new(format!("{on_count}/{all_count}"))
+                                .size(18.0)
+                                .strong(),
+                        );
+                        // #keysToggle: margin-left:auto pins it right; disabled
+                        // while locked (keysToggle.disabled = locked,
+                        // index.html:857).
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let label = if visible {
+                                t(lang, Key::KeysHide)
+                            } else {
+                                t(lang, Key::KeysShow)
+                            };
+                            toggle_clicked = flat_button(
+                                ui,
+                                label,
+                                !locked,
+                                BLUE,
+                                BLUE_DARK,
+                                14.0,
+                                vec2(15.0, 5.0),
+                            )
+                            .clicked();
+                        });
+                    });
+                    // .keys-hint { margin-top: 5px }.
+                    ui.add_space(KEYS_HINT_MARGIN);
+                    ui.label(RichText::new(t(lang, Key::KeysHint)).size(12.0).color(HINT));
+                    if all_off {
+                        // #keysAllOff: display:block only when every key is
+                        // excluded (updateKeysCount, index.html:793-794).
+                        ui.add_space(KEYS_ALL_OFF_MARGIN);
+                        ui.label(
+                            RichText::new(t(lang, Key::KeysAllOff))
+                                .size(13.0)
+                                .color(RED_DARK),
+                        );
+                    }
+                    // .keys-grid-container { margin-top: 15px } — counted from
+                    // the warning when shown, from the hint otherwise (the JS
+                    // div is display:none, not removed).
+                    ui.add_space(KEYS_GRID_CONTAINER_MARGIN);
+                    if visible {
+                        // #keysGridContainer: #ddd border, 4px corners, 10px
+                        // padding, scrollable past 260px (max-height +
+                        // overflow-y).
+                        Frame::new()
+                            .inner_margin(Margin::same(10))
+                            .corner_radius(CornerRadius::same(4))
+                            .stroke(Stroke::new(1.0_f32, LIST_BORDER))
+                            .show(ui, |ui| {
+                                ScrollArea::vertical()
+                                    .max_height(KEYS_GRID_MAX_HEIGHT)
+                                    .show(ui, |ui| {
+                                        for (index, (label, codes)) in
+                                            groups.into_iter().enumerate()
+                                        {
+                                            // .keys-group-label: 12px #888.
+                                            ui.label(
+                                                RichText::new(t(lang, group_key(label)))
+                                                    .size(12.0)
+                                                    .color(HINT),
+                                            );
+                                            // .keys-grid: repeat(auto-fill,
+                                            // minmax(44px, 1fr)) — pack as many
+                                            // 44px columns as fit, then stretch
+                                            // them so the row fills exactly
+                                            // (the 1fr part).
+                                            let available = ui.available_width();
+                                            let columns = ((available + KEY_GRID_GAP)
+                                                / (KEY_BTN_MIN + KEY_GRID_GAP))
+                                                .floor()
+                                                .max(1.0)
+                                                as usize;
+                                            let column_width = ((available
+                                                - (columns as f32 - 1.0) * KEY_GRID_GAP)
+                                                / columns as f32)
+                                                .max(KEY_BTN_MIN);
+                                            Grid::new(label)
+                                                .spacing([KEY_GRID_GAP, KEY_GRID_GAP])
+                                                .show(ui, |ui| {
+                                                    for (position, code) in codes.iter().enumerate()
+                                                    {
+                                                        if position > 0 && position % columns == 0 {
+                                                            ui.end_row();
+                                                        }
+                                                        let on = !excluded.contains(code);
+                                                        // The Numpad group shows
+                                                        // short labels ("0", "*")
+                                                        // — the header already
+                                                        // says Numpad
+                                                        // (index.html:806-811).
+                                                        let text = if label == "kgNumpad" {
+                                                            short_numpad_label(code)
+                                                        } else {
+                                                            key_name(*code)
+                                                        };
+                                                        if key_button(
+                                                            ui,
+                                                            text,
+                                                            on,
+                                                            !locked,
+                                                            column_width,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            toggled = Some(*code);
+                                                        }
+                                                    }
+                                                });
+                                            // .keys-group { margin-bottom: 10px },
+                                            // last-child drops it.
+                                            if index + 1 < group_count {
+                                                ui.add_space(KEY_GROUP_MARGIN);
+                                            }
+                                        }
+                                    });
+                            });
+                    }
+                });
+        });
+
+        // keysToggle click (index.html:839-842): toggle the container. Cannot
+        // fire while locked — the button is disabled.
+        if toggle_clicked {
+            self.keys_grid_open = !self.keys_grid_open;
+        }
+        // toggleExcludedKey (index.html:824-833): flip the code, persist on
+        // EVERY change (saveExcludedKeys parity). The grid re-renders on the
+        // next frame by itself.
+        if let Some(code) = toggled {
+            match self.excluded.iter().position(|excluded| *excluded == code) {
+                Some(position) => {
+                    self.excluded.remove(position);
+                }
+                None => self.excluded.push(code),
+            }
+            // Best-effort write, like the language selector: a failed disk
+            // write must not take the UI down.
+            let _ = settings::save(&Config {
+                excluded_keys: self.excluded.clone(),
+                language: self.lang,
+            });
+        }
+    }
+
     /// Drain the runner channel every frame. `HotkeyEsc` shares the same
     /// idempotent `stop()` path as the in-window ESC key (the Electron build
     /// also had two stop paths: the window keydown handler and the global
@@ -724,6 +1049,33 @@ fn language_name(lang: Language) -> &'static str {
         .unwrap_or("English")
 }
 
+/// The i18n key for a `key_groups()` label — the `data-i18n` attribute on
+/// each `.keys-group-label` (index.html:315-335). The label set is fixed by
+/// `key_groups()` (its union is asserted by the keys test suite), so the
+/// catch-all is unreachable.
+fn group_key(label: &str) -> Key {
+    match label {
+        "kgLetters" => Key::KgLetters,
+        "kgDigits" => Key::KgDigits,
+        "kgNumpad" => Key::KgNumpad,
+        "kgNavigation" => Key::KgNavigation,
+        "kgOther" => Key::KgOther,
+        "kgF13" => Key::KgF13,
+        _ => unreachable!("unknown key_groups() label: {label}"),
+    }
+}
+
+/// The Numpad group's short label: strip the leading "Numpad" or "Num" from
+/// `key_name(code)` — the `replace(/^(Numpad|Num)/, "")` of renderKeysGrid
+/// (index.html:806-811). "Numpad" is tried first: "Numpad0" must lose the
+/// whole prefix, not become "pad0"; "Num*" then strips down to "*".
+fn short_numpad_label(code: &u8) -> &'static str {
+    let name = key_name(*code);
+    name.strip_prefix("Numpad")
+        .or_else(|| name.strip_prefix("Num"))
+        .unwrap_or(name)
+}
+
 // ── Entry point ─────────────────────────────────────────────────────────────
 
 /// Load settings, create the window and hand over to the eframe event loop.
@@ -757,6 +1109,9 @@ pub fn run() -> eframe::Result<()> {
                 status_suffix: String::new(),
                 escape_hint: false,
                 excluded: config.excluded_keys,
+                // #keysGridContainer starts hidden (index.html:313).
+                keys_grid_open: false,
+                keys_grid_was_open: false,
                 coordinates: Vec::new(),
                 // #coordInterval default (index.html:350).
                 coord_interval_input: "5000".to_owned(),
@@ -835,8 +1190,11 @@ impl eframe::App for ClickerApp {
                     );
                 }
 
-                // .coordinate-section: the DOM order has it last (after the
-                // keys section that Task 14 will slot in before it).
+                // .keys-section: the DOM order has it BEFORE the coordinate
+                // section (index.html:301 vs 341) — "Keys in cycle" first,
+                // coordinates second.
+                self.keys_section(ui);
+                // .coordinate-section (index.html:341).
                 self.coords_section(ui);
             });
         });

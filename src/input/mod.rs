@@ -6,8 +6,20 @@
 //! The Win32 senders live in the target-gated `primitives` submodule, whose
 //! items are re-exported here so callers just use `input::send_batch` & co.
 
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::thread;
+use std::time::Duration;
+
 #[cfg(windows)]
 pub mod primitives;
+
+// Run-loop submodules (controller rulings R7/R8): everything below pulls the
+// gated Win32 senders, so the whole set is compiled only on Windows targets.
+#[cfg(windows)]
+pub mod clicker;
+#[cfg(windows)]
+pub mod mover;
 
 #[cfg(windows)]
 pub use primitives::{click_once, release_all_keys, send_batch, set_cursor_pos};
@@ -98,9 +110,30 @@ pub fn build_hybrid_batches(keys: &[u8], alpha_keys: &[u8]) -> HybridBatches {
     }
 }
 
+/// Sleep for `total_ms` in steps of at most 20 ms, aborting as soon as `stop`
+/// is raised — the cooperative-stop wait used by the mover and capture loops.
+/// Layer 1 (host-testable, controller ruling R8): pure std, no Win32.
+pub fn slice_sleep(total_ms: u64, stop: &AtomicBool) {
+    let mut remaining = total_ms;
+    while remaining > 0 {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let step = remaining.min(SLICE_MS);
+        thread::sleep(Duration::from_millis(step));
+        remaining -= step;
+    }
+}
+
+/// Maximum slice length of [`slice_sleep`]: stop latency budget per sleep.
+const SLICE_MS: u64 = 20;
+
 #[cfg(test)]
 mod tests {
-    use crate::input::{build_hybrid_batches, PlanItem};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use crate::input::{build_hybrid_batches, slice_sleep, PlanItem};
 
     // Sample sets from the task brief: n = 3 keys, m = 2 alpha keys.
     const KEYS: [u8; 3] = [0x41, 0x30, 0x60];
@@ -324,6 +357,20 @@ mod tests {
                     keyup: true
                 }),
             ]
+        );
+    }
+
+    /// With the stop flag pre-raised, slice_sleep must bail out almost
+    /// immediately instead of sleeping the full duration (TDD Step 1).
+    #[test]
+    fn slice_sleep_returns_quickly_when_stop_is_pre_raised() {
+        let stop = AtomicBool::new(true);
+        let started = Instant::now();
+        slice_sleep(5000, &stop);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "slice_sleep(5000) with a pre-raised flag took {:?}",
+            started.elapsed()
         );
     }
 }

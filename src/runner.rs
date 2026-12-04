@@ -3,10 +3,14 @@
 //! Stop semantics (controller ruling R9) — exactly one final event per run:
 //! - one run at a time: [`Runner::start`] returns [`StartError::Busy`] while a
 //!   `RunHandle` sits in the slot — the slot IS the busy flag;
-//! - a joiner thread is spawned with every run; once both worker threads have
-//!   finished it clears the slot and, if `stop()` was called during the run
-//!   (`stop_requested`), releases all keys and sends exactly one
-//!   [`AppEvent::Stopped`] (guarded by `stopped_sent` via `compare_exchange`);
+//! - a joiner thread is spawned with every run; once the run's workers are
+//!   done — the clicker is the driver: a coupled mover is never waited on
+//!   past a finished clicker, and one outliving a panicked clicker is
+//!   force-stopped and reaped (a panic is the one exit that never raises the
+//!   shared stop flag; see `joiner_run`) — it clears the slot and, if
+//!   `stop()` was called during the run (`stop_requested`), releases all
+//!   keys and sends exactly one [`AppEvent::Stopped`] (guarded by
+//!   `stopped_sent` via `compare_exchange`);
 //! - a clicker that ends naturally sends [`AppEvent::Complete`] itself and
 //!   raises the shared stop flag only afterwards (extinguishing a coupled
 //!   mover) — natural end never releases keys and never sends `Stopped`;
@@ -15,7 +19,8 @@
 //!   the same `stopped_sent` guard.
 //!
 //! Failure routing (review hardening): a panicked worker thread ends the run
-//! with a single [`AppEvent::Error`] instead of silence; a failed thread spawn
+//! with a single [`AppEvent::Error`] instead of silence, and its run's stop
+//! flag is raised so a coupled mover cannot be orphaned; a failed thread spawn
 //! tears down the half-built run and fails the start; `Moving` with no
 //! coordinates reports [`AppEvent::Complete`] immediately (main.js parity for
 //! a mover that cannot start).
@@ -426,8 +431,21 @@ fn joiner_run(
             let guard = slot.lock().expect("runner slot poisoned");
             match guard.as_ref() {
                 Some(handle) => {
-                    handle.clicker.as_ref().is_none_or(JoinHandle::is_finished)
-                        && handle.mover.as_ref().is_none_or(JoinHandle::is_finished)
+                    let clicker_done = handle.clicker.as_ref().is_none_or(JoinHandle::is_finished);
+                    let mover_done = handle.mover.as_ref().is_none_or(JoinHandle::is_finished);
+                    // The clicker is the run's driver: once it is done, stop
+                    // waiting on a still-live coupled mover here. Either the
+                    // clicker ended naturally — it raised the shared stop
+                    // flag itself, so the mover is already winding down and
+                    // the join below is bounded by one 20 ms slice — or it
+                    // PANICKED, and nothing else will ever raise that flag:
+                    // waiting for the mover in this loop would deadlock the
+                    // run (busy forever, no final event, ESC left grabbed)
+                    // while the mover patrols on. A panicked clicker is
+                    // force-stopped and reaped in the critical section
+                    // below. A mover-only run (Moving, no clicker) still
+                    // waits for its mover.
+                    clicker_done && (mover_done || handle.clicker.is_some())
                 }
                 // Only the joiner itself empties the slot; a missing handle
                 // means this run was already reaped.
@@ -458,15 +476,27 @@ fn joiner_run(
     // no second send path exists. (Keys are not released here: hybrid cycles
     // self-release their batches, and release stays exclusive to the stop
     // path per ruling R9.)
-    let panic_report = handle
+    //
+    // The clicker is joined first — it is the run's driver, and a panic is
+    // the ONE exit that never raises the shared stop flag (a natural end
+    // raises it after `Complete`; ESC/stop raise it in `Runner::stop`). On a
+    // panic it is raised HERE, before the mover join: otherwise a coupled
+    // mover would patrol forever after the run is already over (T8-1 rider;
+    // the old app never had this gap — its taskkill killed the whole process
+    // tree deterministically). Either way the mover join stays bounded: with
+    // the flag up it bails within one 20 ms `slice_sleep` slice.
+    let clicker_report = handle
         .clicker
-        .and_then(|clicker| join_panic(clicker.join(), "clicker"))
-        .or_else(|| {
-            handle
-                .mover
-                .and_then(|mover| join_panic(mover.join(), "mover"))
-        });
-    if let Some(report) = panic_report {
+        .and_then(|clicker| join_panic(clicker.join(), "clicker"));
+    if clicker_report.is_some() {
+        handle.stop.store(true, Ordering::SeqCst);
+    }
+    // The mover is ALWAYS joined — never skipped on a clicker panic — so its
+    // JoinHandle is reaped even when only the clicker panicked.
+    let mover_report = handle
+        .mover
+        .and_then(|mover| join_panic(mover.join(), "mover"));
+    if let Some(report) = clicker_report.or(mover_report) {
         let _ = events.send(AppEvent::Error(report));
         return;
     }

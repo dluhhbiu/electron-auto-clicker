@@ -363,14 +363,21 @@ impl Runner {
         *guard = Some(spawn_capture(self.events.clone(), gen));
     }
 
-    /// The generation id the most recent [`Runner::start_capture`] handed to
-    /// its worker (T13 wiring). `start_capture` returns `()`, so this getter
-    /// is how the UI learns the gen of the request it just made: it keeps a
-    /// copy and drops `Captured`/`CaptureCancelled` answers whose `gen`
-    /// differs — the one possible late answer of a superseded poller (see
-    /// `capture.rs`).
+    /// The LAST generation id a [`Runner::start_capture`] handed to a worker
+    /// (T13 wiring). `start_capture` returns `()`, so this getter is how the
+    /// UI learns the gen of the request it just made: call it AFTER
+    /// `start_capture` and keep a copy, then drop
+    /// `Captured`/`CaptureCancelled` answers whose `gen` differs — the one
+    /// possible late answer of a superseded poller (see `capture.rs`).
+    ///
+    /// `start_capture` publishes its gen with `fetch_add`, which returns the
+    /// PREVIOUS counter value (init 1 → first issued gen is 1, second is 2,
+    /// …), so after that call the counter sits one ABOVE the last issued gen
+    /// and the raw `load()` here would never match a worker answer. Subtract
+    /// the one: the counter only ever grows from 1, so `saturating_sub(1)`
+    /// cannot underflow — it just states the pairing invariant explicitly.
     pub fn current_capture_gen(&self) -> u64 {
-        self.capture_gen.load(Ordering::SeqCst)
+        self.capture_gen.load(Ordering::SeqCst).saturating_sub(1)
     }
 
     /// Spawn-failure teardown (review hardening): stop whatever already

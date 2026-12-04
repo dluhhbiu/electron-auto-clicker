@@ -19,6 +19,12 @@
 //! tears down the half-built run and fails the start; `Moving` with no
 //! coordinates reports [`AppEvent::Complete`] immediately (main.js parity for
 //! a mover that cannot start).
+//!
+//! Global ESC parity (`registerGlobalEsc`/`unregisterGlobalEsc`, main.js:136
+//! -153 + call sites): ESC is registered only while a run is live — the
+//! runner spawns the hotkey watcher after every run thread exists and it is
+//! released by `stop()` (first thing) and by the joiner on every reap, so a
+//! failed spawn can never leave Escape grabbed with nothing running.
 
 use std::any::Any;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,7 +36,7 @@ use std::time::Duration;
 use crate::coords::Coord;
 use crate::input::clicker::{run_hybrid, run_mouse};
 use crate::input::mover::run_mover;
-use crate::input::release_all_keys;
+use crate::input::{release_all_keys, spawn_esc_hotkey, EscHotkey};
 use crate::keys::effective_keys;
 use crate::log::log;
 
@@ -50,9 +56,9 @@ pub enum Mode {
     Moving,
 }
 
-/// Events the runner (and, later, the hotkey/capture layers) push to the UI.
-/// `HotkeyEsc`/`Captured`/`CaptureCancelled`/`CaptureError` are reserved for
-/// Tasks 10/11.
+/// Events the runner pushes to the UI. `HotkeyEsc` is emitted by the global
+/// ESC watcher ([`crate::input::hotkey`]); `Captured`/`CaptureCancelled`/
+/// `CaptureError` are reserved for Task 11.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppEvent {
     HotkeyEsc,
@@ -96,6 +102,12 @@ pub struct Runner {
     events: Sender<AppEvent>,
     slot: Arc<Mutex<Option<RunHandle>>>,
     stopped_sent: Arc<AtomicBool>,
+    /// Global ESC watcher of the current run (`Arc` so the joiner thread can
+    /// own the same slot — same reason as `slot`/`stopped_sent` above).
+    /// `Some` only between a successful run publication and its stop/reap:
+    /// ESC зарегистрирован только пока идёт прогон — как globalShortcut в
+    /// Electron (main.js parity).
+    hotkey: Arc<Mutex<Option<EscHotkey>>>,
 }
 
 impl Runner {
@@ -104,6 +116,7 @@ impl Runner {
             events,
             slot: Arc::new(Mutex::new(None)),
             stopped_sent: Arc::new(AtomicBool::new(false)),
+            hotkey: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -228,9 +241,13 @@ impl Runner {
 
         let slot = Arc::clone(&self.slot);
         let events = self.events.clone();
-        if spawn_worker(move || joiner_run(slot, events)).is_err() {
+        let hotkey = Arc::clone(&self.hotkey);
+        if spawn_worker(move || joiner_run(slot, events, hotkey)).is_err() {
             // The joiner is the run's only reaper: without it the published
             // run would clear busy for no one and never emit a final event.
+            // The ESC slot is still `None` here (publication happens only in
+            // the success branch below), so a failed start cannot leave
+            // Escape grabbed — nothing to cancel, by construction.
             let mut guard = self.slot.lock().expect("runner slot poisoned");
             match guard.take() {
                 Some(handle) => {
@@ -250,6 +267,17 @@ impl Runner {
                 }
             }
         } else {
+            // ESC parity (main.js:409 `registerGlobalEsc()` right after the
+            // spawn succeeded; main.js:628-630 for Moving): the binding is
+            // created only after every worker AND the joiner spawned, so a
+            // spawn failure never grabs Escape with nothing running. The
+            // empty-coords `Moving` early-out and `Busy` returned above this
+            // point for the same reason. The watcher publishes its `HotkeyEsc`
+            // events through the same channel as the run itself; a press
+            // during this window still lands before the joiner stops the
+            // watcher, which is exactly what ESC is for.
+            *self.hotkey.lock().expect("esc hotkey slot poisoned") =
+                Some(spawn_esc_hotkey(self.events.clone()));
             Ok(())
         }
     }
@@ -258,8 +286,18 @@ impl Runner {
     /// stopped; the joiner does the join/release/`Stopped` work. Not busy:
     /// still send one `Stopped` (main.js parity for stop-without-clicker),
     /// guarded by the same one-shot flag so repeated stops stay silent.
+    /// Either way the run's global ESC binding is released first (main.js
+    /// parity: the stop handlers call `unregisterGlobalEsc()`).
     pub fn stop(&self) {
         let guard = self.slot.lock().expect("runner slot poisoned");
+        // ESC parity first (main.js stop-clicker handlers call
+        // `unregisterGlobalEsc()`): release the binding before touching any
+        // stop flags, in both the busy and the idle branch. Slot order
+        // (slot → hotkey) matches the joiner's, so this cannot deadlock with
+        // a concurrent reap; `take` makes repeated stops no-ops.
+        if let Some(hotkey) = self.hotkey.lock().expect("esc hotkey slot poisoned").take() {
+            hotkey.stop();
+        }
         match guard.as_ref() {
             Some(handle) => {
                 handle.stop.store(true, Ordering::SeqCst);
@@ -310,9 +348,14 @@ impl Runner {
 
 /// Joiner thread body: wait for both worker threads of the run to finish,
 /// then — in one critical section, so concurrent `start`/`stop` serialize
-/// behind it — clear busy, join the finished threads, and on a requested stop
-/// release all keys and send exactly one [`AppEvent::Stopped`].
-fn joiner_run(slot: Arc<Mutex<Option<RunHandle>>>, events: Sender<AppEvent>) {
+/// behind it — clear busy, release the run's ESC hotkey, join the finished
+/// threads, and on a requested stop release all keys and send exactly one
+/// [`AppEvent::Stopped`].
+fn joiner_run(
+    slot: Arc<Mutex<Option<RunHandle>>>,
+    events: Sender<AppEvent>,
+    hotkey: Arc<Mutex<Option<EscHotkey>>>,
+) {
     loop {
         let done = {
             let guard = slot.lock().expect("runner slot poisoned");
@@ -336,6 +379,14 @@ fn joiner_run(slot: Arc<Mutex<Option<RunHandle>>>, events: Sender<AppEvent>) {
     let Some(handle) = guard.take() else {
         return;
     };
+    // ESC parity (main.js:437/456/617 — `unregisterGlobalEsc()` runs on every
+    // close/error path, natural completion included): the run is over, so its
+    // binding goes with it. Done first, inside this same critical section, so
+    // a stop that already took the hotkey stays a no-op here and the lock
+    // order (slot → hotkey) matches `Runner::stop`.
+    if let Some(esc) = hotkey.lock().expect("esc hotkey slot poisoned").take() {
+        esc.stop();
+    }
     // Review hardening: a panicked worker must not end the run silently. The
     // Error is the run's final event and wins regardless of `stop_requested`;
     // it is sent inside this same critical section, so exactly-once holds and

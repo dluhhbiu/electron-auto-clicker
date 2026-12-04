@@ -19,8 +19,12 @@ pub mod primitives;
 #[cfg(windows)]
 pub mod clicker;
 #[cfg(windows)]
+pub mod hotkey;
+#[cfg(windows)]
 pub mod mover;
 
+#[cfg(windows)]
+pub use hotkey::{spawn_esc_hotkey, EscHotkey};
 #[cfg(windows)]
 pub use primitives::{click_once, release_all_keys, send_batch, set_cursor_pos};
 

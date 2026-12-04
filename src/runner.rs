@@ -13,7 +13,14 @@
 //! - [`Runner::stop`] with nothing running still sends one `Stopped` (the
 //!   main.js parity: stop without a clicker replies `clicker-stopped`), through
 //!   the same `stopped_sent` guard.
+//!
+//! Failure routing (review hardening): a panicked worker thread ends the run
+//! with a single [`AppEvent::Error`] instead of silence; a failed thread spawn
+//! tears down the half-built run and fails the start; `Moving` with no
+//! coordinates reports [`AppEvent::Complete`] immediately (main.js parity for
+//! a mover that cannot start).
 
+use std::any::Any;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -58,7 +65,10 @@ pub enum AppEvent {
 /// Why a run could not start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartError {
-    /// A run is already active (the slot is occupied).
+    /// A run is already active (the slot is occupied). Also doubles as "not
+    /// started" on internal spawn failure: the plan's interface has no other
+    /// variant (changing it is out of scope), and the UI treats the result as
+    /// a no-op — the failure itself is reported as an [`AppEvent::Error`].
     Busy,
 }
 
@@ -100,11 +110,14 @@ impl Runner {
         self.slot.lock().expect("runner slot poisoned").is_some()
     }
 
-    /// Start a run; [`StartError::Busy`] if one is already active.
+    /// Start a run; [`StartError::Busy`] if one is already active (or if a
+    /// worker could not be spawned — see [`StartError::Busy`]).
     ///
     /// The four clicker modes additionally spawn a coupled no-click mover when
     /// `coords` is non-empty (spec'd feature, shared stop flag); [`Mode::Moving`]
-    /// spawns only the mover, with clicks.
+    /// spawns only the mover, with clicks — and with no coordinates it reports
+    /// [`AppEvent::Complete`] immediately instead of starting (main.js parity:
+    /// `if (!started) { event.reply("clicker-complete"); return; }`).
     pub fn start(
         &self,
         mode: Mode,
@@ -115,39 +128,67 @@ impl Runner {
         if guard.is_some() {
             return Err(StartError::Busy);
         }
+        let coords = coords.unwrap_or_default();
+
+        // Nothing to move: report completion instead of spawning a run whose
+        // mover would exit silently with no event at all.
+        if mode == Mode::Moving && coords.is_empty() {
+            let _ = self.events.send(AppEvent::Complete);
+            return Ok(());
+        }
+
         // Fresh run: re-arm the one-shot Stopped guard.
         self.stopped_sent.store(false, Ordering::SeqCst);
 
         let stop = Arc::new(AtomicBool::new(false));
-        let coords = coords.unwrap_or_default();
         let excluded = excluded.map(<[u8]>::to_vec);
 
+        // Builder (not thread::spawn) so OS thread exhaustion is a handled
+        // Err, not a panic: every failure funnels into `spawn_failed`, which
+        // reaps the partial run before the slot is ever published (or right
+        // after, for a failed joiner). The slot guard stays held throughout,
+        // so no concurrent start can slip in during teardown.
         let clicker = match mode {
             Mode::Clicks => {
                 let events = self.events.clone();
-                let stop = Arc::clone(&stop);
-                Some(thread::spawn(move || {
-                    run_mouse(&stop, &events, Some(TIMED_SECONDS))
-                }))
+                let worker_stop = Arc::clone(&stop);
+                match spawn_worker(move || run_mouse(&worker_stop, &events, Some(TIMED_SECONDS))) {
+                    Ok(handle) => Some(handle),
+                    Err(_) => return self.spawn_failed(&stop, None, None),
+                }
             }
             Mode::ClicksInfinite => {
                 let events = self.events.clone();
-                let stop = Arc::clone(&stop);
-                Some(thread::spawn(move || run_mouse(&stop, &events, None)))
+                let worker_stop = Arc::clone(&stop);
+                match spawn_worker(move || run_mouse(&worker_stop, &events, None)) {
+                    Ok(handle) => Some(handle),
+                    Err(_) => return self.spawn_failed(&stop, None, None),
+                }
             }
             Mode::Hybrid => {
                 let events = self.events.clone();
-                let stop = Arc::clone(&stop);
-                Some(thread::spawn(move || {
-                    run_hybrid(&stop, &events, Some(TIMED_SECONDS), excluded.as_deref())
-                }))
+                let worker_stop = Arc::clone(&stop);
+                match spawn_worker(move || {
+                    run_hybrid(
+                        &worker_stop,
+                        &events,
+                        Some(TIMED_SECONDS),
+                        excluded.as_deref(),
+                    )
+                }) {
+                    Ok(handle) => Some(handle),
+                    Err(_) => return self.spawn_failed(&stop, None, None),
+                }
             }
             Mode::HybridInfinite => {
                 let events = self.events.clone();
-                let stop = Arc::clone(&stop);
-                Some(thread::spawn(move || {
-                    run_hybrid(&stop, &events, None, excluded.as_deref())
-                }))
+                let worker_stop = Arc::clone(&stop);
+                match spawn_worker(move || {
+                    run_hybrid(&worker_stop, &events, None, excluded.as_deref())
+                }) {
+                    Ok(handle) => Some(handle),
+                    Err(_) => return self.spawn_failed(&stop, None, None),
+                }
             }
             Mode::Moving => None,
         };
@@ -161,10 +202,16 @@ impl Runner {
             }
             _ => None,
         };
-        let mover = mover_job.map(|(with_click, coords)| {
-            let stop = Arc::clone(&stop);
-            thread::spawn(move || run_mover(&stop, &coords, with_click))
-        });
+        let mover = match mover_job
+            .map(|(with_click, coords)| {
+                let worker_stop = Arc::clone(&stop);
+                spawn_worker(move || run_mover(&worker_stop, &coords, with_click))
+            })
+            .transpose()
+        {
+            Ok(mover) => mover,
+            Err(_) => return self.spawn_failed(&stop, clicker, None),
+        };
 
         *guard = Some(RunHandle {
             stop,
@@ -177,8 +224,30 @@ impl Runner {
 
         let slot = Arc::clone(&self.slot);
         let events = self.events.clone();
-        thread::spawn(move || joiner_run(slot, events));
-        Ok(())
+        if spawn_worker(move || joiner_run(slot, events)).is_err() {
+            // The joiner is the run's only reaper: without it the published
+            // run would clear busy for no one and never emit a final event.
+            let mut guard = self.slot.lock().expect("runner slot poisoned");
+            match guard.take() {
+                Some(handle) => {
+                    let RunHandle {
+                        stop,
+                        clicker,
+                        mover,
+                        ..
+                    } = handle;
+                    self.spawn_failed(&stop, clicker, mover)
+                }
+                None => {
+                    let _ = self
+                        .events
+                        .send(AppEvent::Error("failed to spawn worker".into()));
+                    Err(StartError::Busy)
+                }
+            }
+        } else {
+            Ok(())
+        }
     }
 
     /// Cooperative stop. Busy: raise the shared flag and mark the run
@@ -202,6 +271,36 @@ impl Runner {
                 }
             }
         }
+    }
+
+    /// Spawn-failure teardown (review hardening): stop whatever already
+    /// spawned, reap it, report one [`AppEvent::Error`], and fail the start.
+    /// `StartError::Busy` doubles as "not started" here — the plan's enum has
+    /// no other variant (changing the interface is out of scope) and the UI
+    /// treats it as a no-op. The caller holds the slot lock (or has already
+    /// emptied the slot), so this must not lock again; worker threads never
+    /// lock the slot, so joining under it cannot deadlock.
+    ///
+    /// Keys are deliberately NOT released here: workers exit between hybrid
+    /// cycles (batches self-release), so nothing can be left pressed — the
+    /// release stays exclusive to the stop path per ruling R9.
+    fn spawn_failed(
+        &self,
+        stop: &AtomicBool,
+        clicker: Option<JoinHandle<()>>,
+        mover: Option<JoinHandle<()>>,
+    ) -> Result<(), StartError> {
+        stop.store(true, Ordering::SeqCst);
+        if let Some(clicker) = clicker {
+            let _ = clicker.join();
+        }
+        if let Some(mover) = mover {
+            let _ = mover.join();
+        }
+        let _ = self
+            .events
+            .send(AppEvent::Error("failed to spawn worker".into()));
+        Err(StartError::Busy)
     }
 }
 
@@ -233,11 +332,23 @@ fn joiner_run(slot: Arc<Mutex<Option<RunHandle>>>, events: Sender<AppEvent>) {
     let Some(handle) = guard.take() else {
         return;
     };
-    if let Some(clicker) = handle.clicker {
-        let _ = clicker.join();
-    }
-    if let Some(mover) = handle.mover {
-        let _ = mover.join();
+    // Review hardening: a panicked worker must not end the run silently. The
+    // Error is the run's final event and wins regardless of `stop_requested`;
+    // it is sent inside this same critical section, so exactly-once holds and
+    // no second send path exists. (Keys are not released here: hybrid cycles
+    // self-release their batches, and release stays exclusive to the stop
+    // path per ruling R9.)
+    let panic_report = handle
+        .clicker
+        .and_then(|clicker| join_panic(clicker.join(), "clicker"))
+        .or_else(|| {
+            handle
+                .mover
+                .and_then(|mover| join_panic(mover.join(), "mover"))
+        });
+    if let Some(report) = panic_report {
+        let _ = events.send(AppEvent::Error(report));
+        return;
     }
     if !handle.stop_requested.load(Ordering::SeqCst) {
         return; // natural end: clicker already sent Complete; no release, no Stopped
@@ -250,4 +361,19 @@ fn joiner_run(slot: Arc<Mutex<Option<RunHandle>>>, events: Sender<AppEvent>) {
     {
         let _ = events.send(AppEvent::Stopped);
     }
+}
+
+/// Map a worker join result to its panic report (`"<worker> thread panicked"`),
+/// or `None` when the thread exited cleanly.
+fn join_panic(result: Result<(), Box<dyn Any + Send>>, worker: &str) -> Option<String> {
+    result.err().map(|_| format!("{worker} thread panicked"))
+}
+
+/// Builder-based spawn: OS thread exhaustion surfaces as `Err` instead of the
+/// `thread::spawn` panic, so a half-built run can be torn down cleanly.
+fn spawn_worker<F>(f: F) -> std::io::Result<JoinHandle<()>>
+where
+    F: FnOnce() + Send + 'static,
+{
+    thread::Builder::new().spawn(f)
 }

@@ -31,6 +31,8 @@ use crate::coords::Coord;
 use crate::input::clicker::{run_hybrid, run_mouse};
 use crate::input::mover::run_mover;
 use crate::input::release_all_keys;
+use crate::keys::effective_keys;
+use crate::log::log;
 
 /// Duration of the timed clicker modes (`CLICK_DURATION_SECONDS`, main.js:302).
 const TIMED_SECONDS: u64 = 10;
@@ -166,6 +168,7 @@ impl Runner {
                 }
             }
             Mode::Hybrid => {
+                warn_if_no_keys(excluded.as_deref());
                 let events = self.events.clone();
                 let worker_stop = Arc::clone(&stop);
                 match spawn_worker(move || {
@@ -181,6 +184,7 @@ impl Runner {
                 }
             }
             Mode::HybridInfinite => {
+                warn_if_no_keys(excluded.as_deref());
                 let events = self.events.clone();
                 let worker_stop = Arc::clone(&stop);
                 match spawn_worker(move || {
@@ -367,6 +371,20 @@ fn joiner_run(slot: Arc<Mutex<Option<RunHandle>>>, events: Sender<AppEvent>) {
 /// or `None` when the thread exited cleanly.
 fn join_panic(result: Result<(), Box<dyn Any + Send>>, worker: &str) -> Option<String> {
     result.err().map(|_| format!("{worker} thread panicked"))
+}
+
+/// main.js parity (`warnIfNoKeysEnabled`, main.js:479-483): a hybrid run with
+/// every key excluded is still structurally valid — click + bare Shift
+/// batches — but the user probably did not mean it, so log a heads-up before
+/// the workers start. Called only from the hybrid arms (main.js invokes it
+/// only in the hybrid handlers), which keeps the Busy and empty-coordinates
+/// `Moving` early-outs warning-free. The set is computed here once per start;
+/// the dispatch itself passes `excluded` to [`run_hybrid`], whose interface
+/// (`Option<&[u8]>`) stays untouched per this task's file scope.
+fn warn_if_no_keys(excluded: Option<&[u8]>) {
+    if effective_keys(excluded).keys.is_empty() {
+        log("Warning: all keys are excluded — the clicker will only click");
+    }
 }
 
 /// Builder-based spawn: OS thread exhaustion surfaces as `Err` instead of the

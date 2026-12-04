@@ -1182,6 +1182,15 @@ fn short_numpad_label(code: &u8) -> &'static str {
 
 // ── Entry point ─────────────────────────────────────────────────────────────
 
+/// Decode the committed app icon for the runtime window icon (title bar and
+/// taskbar). The exe-level icon comes from winresource in build.rs, but eframe
+/// keeps showing its default "E" logo in the window unless an icon is supplied
+/// here — parity with `BrowserWindow { icon }` (main.js:30-38). `None` falls
+/// back to the built-in logo instead of crashing on a corrupt asset.
+fn load_icon() -> Option<egui::IconData> {
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).ok()
+}
+
 /// Load settings, create the window and hand over to the eframe event loop.
 pub fn run() -> eframe::Result<()> {
     let (event_tx, event_rx) = channel();
@@ -1189,19 +1198,23 @@ pub fn run() -> eframe::Result<()> {
     let config = settings::load();
     log("App started");
 
+    let mut viewport = egui::ViewportBuilder::default()
+        // Startup title in the restored language; later switches go
+        // through ViewportCommand::Title in the language selector.
+        .with_title(t(config.language, Key::Title))
+        .with_maximized(true);
+    if let Some(icon) = load_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            // Startup title in the restored language; later switches go
-            // through ViewportCommand::Title in the language selector.
-            .with_title(t(config.language, Key::Title))
-            .with_maximized(true),
+        viewport,
         ..Default::default()
     };
 
     eframe::run_native(
         // App id (persistence folder naming); the visible title comes from
-        // the viewport builder. The window icon is attached by build.rs
-        // (winresource) — nothing to do here.
+        // the viewport builder. The exe/taskbar icon is embedded by build.rs
+        // (winresource); the runtime window icon comes from load_icon().
         "Auto Clicker",
         options,
         Box::new(move |cc| {

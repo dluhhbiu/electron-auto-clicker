@@ -1,0 +1,39 @@
+name: Rust
+
+on:
+  push:
+    branches: [master, rust-rewrite]
+  pull_request:
+    branches: [master, rust-rewrite]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install MinGW-w64 cross compiler
+        run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
+
+      - name: Add Windows GNU target
+        run: rustup target add x86_64-pc-windows-gnu
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Clippy (lib)
+        run: cargo clippy --lib -- -D warnings
+
+      - name: Test (lib)
+        run: cargo test --lib
+
+      - name: Check (windows-gnu)
+        run: cargo check --target x86_64-pc-windows-gnu

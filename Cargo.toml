@@ -1,0 +1,47 @@
+[package]
+name = "clicker-app"
+version = "2.0.0"
+edition = "2021"
+build = "build.rs"
+
+[[bin]]
+name = "ClickerApp"
+path = "src/main.rs"
+
+[lib]
+name = "clicker_app"
+path = "src/lib.rs"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["glow"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "6"
+
+# Target-gated: the `windows` crate pulls in `windows-future`, which does not
+# compile on non-Windows hosts, while `cargo test --lib` / `cargo clippy --lib`
+# run on Linux CI.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_System_Threading",
+] }
+
+# Target-gated: without a Linux backend feature, winit refuses to compile on
+# Linux ("platform not supported"), which breaks host-side `cargo test --lib`
+# / `cargo clippy --lib` on CI. Windows builds keep glow only.
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.31", default-features = false, features = ["x11", "wayland"] }
+
+[build-dependencies]
+winresource = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true

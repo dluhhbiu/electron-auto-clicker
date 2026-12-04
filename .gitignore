@@ -7,3 +7,4 @@ debug.log
 *.zip
 electron-builder.yml
 builder-debug.yml
+/target

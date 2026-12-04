@@ -194,6 +194,10 @@ fn apply_theme(ctx: &Context) {
     ctx.set_visuals(egui::Visuals::light());
     ctx.style_mut(|style| {
         style.visuals.panel_fill = BG;
+        // Legacy scrollbars: a solid thin 6px gutter (HTML `overflow-y: auto`
+        // reserves its width) — a constant content width means toggling keys
+        // or a bar appearing can never reflow the grid mid-scroll.
+        style.spacing.scroll = egui::style::ScrollStyle::solid();
         // `button { padding: 15px 30px }` (egui padding is (x, y)). The mode
         // rows re-apply [`MODE_BUTTON_PADDING`] in their own scope; the
         // language selector overrides it with the select's 5px 10px.
@@ -766,6 +770,7 @@ impl ClickerApp {
                 .stroke(Stroke::new(1.0_f32, LIST_BORDER))
                 .show(ui, |ui| {
                     ScrollArea::vertical()
+                        .id_salt("coords_list_scroll")
                         .max_height(LIST_MAX_HEIGHT)
                         .show(ui, |ui| {
                             if self.coordinates.is_empty() {
@@ -979,11 +984,12 @@ impl ClickerApp {
                         .color(RED_DARK),
                 );
             }
-            // .keys-grid-container { margin-top: 15px } — counted from
-            // the warning when shown, from the hint otherwise (the JS
-            // div is display:none, not removed).
-            ui.add_space(KEYS_GRID_CONTAINER_MARGIN);
             if visible {
+                // .keys-grid-container { margin-top: 15px } — counted from
+                // the warning when shown, from the hint otherwise (the JS
+                // div is display:none, not removed, so the margin collapses
+                // with it).
+                ui.add_space(KEYS_GRID_CONTAINER_MARGIN);
                 // #keysGridContainer: #ddd border, 4px corners, 10px
                 // padding, scrollable past 260px (max-height +
                 // overflow-y).
@@ -993,6 +999,14 @@ impl ClickerApp {
                     .stroke(Stroke::new(1.0_f32, LIST_BORDER))
                     .show(ui, |ui| {
                         ScrollArea::vertical()
+                            .id_salt("keys_grid_scroll")
+                            // The bar never pops in/out on toggle (it would
+                            // re-wrap the grid — the "scroll jumped" bug):
+                            // solid style reserves its gutter, visibility is
+                            // pinned to AlwaysVisible.
+                            .scroll_bar_visibility(
+                                egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                            )
                             .max_height(KEYS_GRID_MAX_HEIGHT)
                             .show(ui, |ui| {
                                 for (index, (label, codes)) in groups.into_iter().enumerate() {
@@ -1291,72 +1305,75 @@ impl eframe::App for ClickerApp {
             } else {
                 (available - self.last_content_height) / 2.0
             };
-            ScrollArea::vertical().show(ui, |ui| {
-                ui.add_space(top_pad);
+            ScrollArea::vertical()
+                .id_salt("page_scroll")
+                .show(ui, |ui| {
+                    ui.add_space(top_pad);
 
-                let column = ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
-                    // h1: 24px #333.
-                    ui.label(
-                        RichText::new(t(self.lang, Key::Title))
-                            .heading()
-                            .size(24.0)
-                            .color(HEADING),
-                    );
-                    ui.add_space(HEADING_MARGIN);
+                    let column =
+                        ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+                            // h1: 24px #333.
+                            ui.label(
+                                RichText::new(t(self.lang, Key::Title))
+                                    .heading()
+                                    .size(24.0)
+                                    .color(HEADING),
+                            );
+                            ui.add_space(HEADING_MARGIN);
 
-                    // Row 1 — clicks; row 2 — click+keys; row 3 — mover.
-                    // Each row is one centered group (see
-                    // [`ClickerApp::centered_mode_row`]).
-                    self.centered_mode_row(
-                        ui,
-                        0,
-                        &[
-                            (Mode::Clicks, Key::Clicks10sec),
-                            (Mode::ClicksInfinite, Key::ClicksEsc),
-                        ],
-                    );
-                    ui.add_space(ROW_MARGIN);
-                    self.centered_mode_row(
-                        ui,
-                        1,
-                        &[
-                            (Mode::Hybrid, Key::ClickKeys10sec),
-                            (Mode::HybridInfinite, Key::ClickKeysEsc),
-                        ],
-                    );
-                    ui.add_space(ROW_MARGIN);
-                    self.centered_mode_row(ui, 2, &[(Mode::Moving, Key::StartMovingMouse)]);
+                            // Row 1 — clicks; row 2 — click+keys; row 3 — mover.
+                            // Each row is one centered group (see
+                            // [`ClickerApp::centered_mode_row`]).
+                            self.centered_mode_row(
+                                ui,
+                                0,
+                                &[
+                                    (Mode::Clicks, Key::Clicks10sec),
+                                    (Mode::ClicksInfinite, Key::ClicksEsc),
+                                ],
+                            );
+                            ui.add_space(ROW_MARGIN);
+                            self.centered_mode_row(
+                                ui,
+                                1,
+                                &[
+                                    (Mode::Hybrid, Key::ClickKeys10sec),
+                                    (Mode::HybridInfinite, Key::ClickKeysEsc),
+                                ],
+                            );
+                            ui.add_space(ROW_MARGIN);
+                            self.centered_mode_row(ui, 2, &[(Mode::Moving, Key::StartMovingMouse)]);
 
-                    // #status: 16px #666, margin-top 20px.
-                    ui.add_space(ROW_MARGIN);
-                    ui.label(RichText::new(self.status_text()).size(16.0).color(STATUS));
-                    if self.escape_hint {
-                        // .escape-hint: 14px #888, margin-top 10px — only while an
-                        // unlimited (or mover) run is live.
-                        ui.add_space(10.0);
-                        ui.label(
-                            RichText::new(t(self.lang, Key::PressEscToStop))
-                                .size(14.0)
-                                .color(HINT),
-                        );
-                    }
+                            // #status: 16px #666, margin-top 20px.
+                            ui.add_space(ROW_MARGIN);
+                            ui.label(RichText::new(self.status_text()).size(16.0).color(STATUS));
+                            if self.escape_hint {
+                                // .escape-hint: 14px #888, margin-top 10px — only while an
+                                // unlimited (or mover) run is live.
+                                ui.add_space(10.0);
+                                ui.label(
+                                    RichText::new(t(self.lang, Key::PressEscToStop))
+                                        .size(14.0)
+                                        .color(HINT),
+                                );
+                            }
 
-                    // .keys-section { margin-top: 20px } — the DOM order has
-                    // the keys card BEFORE the coordinate card (index.html:301
-                    // vs 341): "Keys in cycle" first, coordinates second.
-                    ui.add_space(KEYS_SECTION_MARGIN_TOP);
-                    self.keys_section(ui);
-                    // .coordinate-section { margin-top: 30px }
-                    // (index.html:341).
-                    ui.add_space(SECTION_MARGIN_TOP);
-                    self.coords_section(ui);
+                            // .keys-section { margin-top: 20px } — the DOM order has
+                            // the keys card BEFORE the coordinate card (index.html:301
+                            // vs 341): "Keys in cycle" first, coordinates second.
+                            ui.add_space(KEYS_SECTION_MARGIN_TOP);
+                            self.keys_section(ui);
+                            // .coordinate-section { margin-top: 30px }
+                            // (index.html:341).
+                            ui.add_space(SECTION_MARGIN_TOP);
+                            self.coords_section(ui);
+                        });
+
+                    // Feed the next frame's `justify-content:center` reserve with
+                    // the height this column actually used (two-frame trick, see
+                    // `last_content_height`).
+                    self.last_content_height = column.response.rect.height();
                 });
-
-                // Feed the next frame's `justify-content:center` reserve with
-                // the height this column actually used (two-frame trick, see
-                // `last_content_height`).
-                self.last_content_height = column.response.rect.height();
-            });
         });
 
         // The runner reports through a plain mpsc channel which cannot wake

@@ -361,14 +361,13 @@ pub struct ClickerApp {
     excluded: Vec<u8>,
     /// The keys grid container's user-driven visibility (`#keysGridContainer`
     /// starts `hidden`, index.html:313; the Show/Hide button toggles it).
+    /// Effective visibility derives per frame as `!is_busy() && self` —
+    /// `setKeysLocked(true)` hides the container UNCONDITIONALLY
+    /// (index.html:858-860), and since the toggle button is disabled while
+    /// locked, this field still holds the pre-run value at unlock — which is
+    /// exactly the JS restore (`hidden = !keysGridWasOpen`, index.html:862),
+    /// so no shadow copy of the expansion state is needed.
     keys_grid_open: bool,
-    /// Expansion state captured when a run starts (`keysGridWasOpen`,
-    /// index.html:853): `setKeysLocked(true)` stores it and hides the
-    /// container, unlock restores it. Captured in [`ClickerApp::mode_button`]
-    /// — the exact `disableAllButtons()` call site — never per frame: the
-    /// Show/Hide button is disabled while locked, so `keys_grid_open` cannot
-    /// drift away from the capture during a run.
-    keys_grid_was_open: bool,
     /// Captured move points. The Moving button is enabled exactly when this
     /// is non-empty (`updateMovingBtnState` parity, index.html:657 — egui
     /// re-evaluates it every frame, so no explicit re-render step is needed).
@@ -461,13 +460,6 @@ impl ClickerApp {
             .start(mode, to_payload(&self.coordinates), Some(&self.excluded))
             .is_ok()
         {
-            // setKeysLocked(true) parity: the JS captures keysGridWasOpen in
-            // the start click handler via disableAllButtons()
-            // (index.html:876/859), not per frame. This is the same edge:
-            // start() only succeeds on the idle→busy transition, and the
-            // busy grid's visibility derives from this capture until the
-            // final event releases the lock.
-            self.keys_grid_was_open = self.keys_grid_open;
             self.status_key = Self::running_status_key(mode);
             self.status_suffix = String::new();
             self.escape_hint = Self::shows_escape_hint(mode);
@@ -777,14 +769,14 @@ impl ClickerApp {
         // setKeysLocked parity is derived per frame: `locked` IS is_busy()
         // (the runner slot — a pending capture does not lock the grid, exactly
         // like the JS, whose setKeysLocked is only driven by the start
-        // buttons). Effective container visibility: the user's toggle while
-        // idle, the pre-run capture while busy.
+        // buttons). setKeysLocked(true) hides the container UNCONDITIONALLY
+        // (index.html:858-860); at unlock `keys_grid_open` is restored as-is —
+        // exact JS semantics, because the Show/Hide button is disabled while
+        // locked and cannot have changed during the run (no keysGridWasOpen
+        // capture needed). The toggle label follows the same effective
+        // visibility (updateKeysToggleText, index.html:835-837).
         let locked = self.runner.is_busy();
-        let visible = if locked {
-            self.keys_grid_was_open
-        } else {
-            self.keys_grid_open
-        };
+        let visible = !locked && self.keys_grid_open;
         let lang = self.lang;
         let all_count = ALL_KEYS.len();
         // updateKeysCount: the number of keys the hybrid mode WILL press,
@@ -1111,7 +1103,6 @@ pub fn run() -> eframe::Result<()> {
                 excluded: config.excluded_keys,
                 // #keysGridContainer starts hidden (index.html:313).
                 keys_grid_open: false,
-                keys_grid_was_open: false,
                 coordinates: Vec::new(),
                 // #coordInterval default (index.html:350).
                 coord_interval_input: "5000".to_owned(),

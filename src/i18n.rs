@@ -518,4 +518,46 @@ mod tests {
         assert_eq!(Language::from_code("RU"), Language::En);
         assert_eq!(Language::from_code("ru "), Language::En);
     }
+
+    /// Font coverage guard: every character the UI can render — each `t()`
+    /// value in all six languages, the selector's native language names and
+    /// every `key_name()` over `ALL_KEYS` — must exist in
+    /// `fonts/charset.txt`, the glyph inventory the committed subset fonts
+    /// (`latin.ttf`/`sc.ttf`/`kr.ttf`) were built from. A character missing
+    /// here would render as tofu (□). Regenerate inventory and subsets with
+    /// `tools/make-font-subsets.py` after editing any UI string.
+    #[test]
+    fn every_renderable_char_is_present_in_the_font_charset() {
+        let charset: std::collections::HashSet<char> =
+            include_str!("../fonts/charset.txt").chars().collect();
+        let mut sources: Vec<(String, String)> = Vec::new();
+        for (lang, name) in ALL_LANGUAGES {
+            sources.push((format!("{lang:?} selector name"), (*name).to_owned()));
+        }
+        for lang in EVERY_LANGUAGE {
+            for key in EVERY_KEY {
+                sources.push((format!("{lang:?} {key:?}"), t(lang, key).to_owned()));
+            }
+        }
+        for code in crate::keys::ALL_KEYS {
+            sources.push((
+                format!("key_name(0x{code:02X})"),
+                crate::keys::key_name(code).to_owned(),
+            ));
+        }
+        let mut missing: Vec<String> = Vec::new();
+        for (source, text) in &sources {
+            for ch in text.chars() {
+                if !charset.contains(&ch) {
+                    missing.push(format!("{source}: {}", ch.escape_unicode()));
+                }
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "{} char(s) missing from fonts/charset.txt (would render as tofu):\n{}",
+            missing.len(),
+            missing.join("\n")
+        );
+    }
 }

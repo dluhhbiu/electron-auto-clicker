@@ -8,3 +8,4 @@ debug.log
 electron-builder.yml
 builder-debug.yml
 /target
+tools/cache/

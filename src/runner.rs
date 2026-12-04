@@ -27,7 +27,7 @@
 //! failed spawn can never leave Escape grabbed with nothing running.
 
 use std::any::Any;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -36,7 +36,7 @@ use std::time::Duration;
 use crate::coords::Coord;
 use crate::input::clicker::{run_hybrid, run_mouse};
 use crate::input::mover::run_mover;
-use crate::input::{release_all_keys, spawn_esc_hotkey, EscHotkey};
+use crate::input::{release_all_keys, spawn_capture, spawn_esc_hotkey, CaptureHandle, EscHotkey};
 use crate::keys::effective_keys;
 use crate::log::log;
 
@@ -58,7 +58,7 @@ pub enum Mode {
 
 /// Events the runner pushes to the UI. `HotkeyEsc` is emitted by the global
 /// ESC watcher ([`crate::input::hotkey`]); `Captured`/`CaptureCancelled`/
-/// `CaptureError` are reserved for Task 11.
+/// `CaptureError` by the click-capture worker ([`crate::input::capture`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppEvent {
     HotkeyEsc,
@@ -108,6 +108,20 @@ pub struct Runner {
     /// ESC зарегистрирован только пока идёт прогон — как globalShortcut в
     /// Electron (main.js parity).
     hotkey: Arc<Mutex<Option<EscHotkey>>>,
+    /// Live "Add point by click" poller ([`crate::input::capture`]) — `Some`
+    /// while one is live. Independent of the run slot on purpose: capture is
+    /// available while the clicker is idle AND while it runs (main.js wires
+    /// `capture-mouse-click` with no busy check), so it never touches
+    /// `RunHandle`, the busy flag or key release.
+    capture: Mutex<Option<CaptureHandle>>,
+    /// Generation id handed to each capture worker at spawn; `fetch_add`
+    /// keeps it monotonic across requests. The UI drops
+    /// `Captured`/`CaptureCancelled` answers whose `gen` is older than the
+    /// current one (wired in T13) — that is what makes superseding safe for
+    /// a late answer of the request it replaced. Atomic per the task
+    /// interface, though every current access sits behind the capture lock;
+    /// `u64` wraparound needs 2^64 capture requests — unreachable.
+    capture_gen: AtomicU64,
 }
 
 impl Runner {
@@ -117,6 +131,8 @@ impl Runner {
             slot: Arc::new(Mutex::new(None)),
             stopped_sent: Arc::new(AtomicBool::new(false)),
             hotkey: Arc::new(Mutex::new(None)),
+            capture: Mutex::new(None),
+            capture_gen: AtomicU64::new(1),
         }
     }
 
@@ -313,6 +329,38 @@ impl Runner {
                 }
             }
         }
+    }
+
+    /// Start a click-capture poller — "Add point by click" (main.js:699).
+    /// Supersedes any previous capture (main.js:700-703): the old worker is
+    /// stopped and joined BEFORE the new one spawns, so at most one poller
+    /// is ever live and a superseded poller can never answer a second time.
+    ///
+    /// Deliberately independent of the run slot (see the `capture` field
+    /// doc): callable while the clicker is idle or while a run is live. The
+    /// capture worker owns its ESC detection (async-key polling,
+    /// main.js:733), which coexists with a run's global hotkey watcher.
+    pub fn start_capture(&self) {
+        let mut guard = self.capture.lock().expect("capture slot poisoned");
+        // Supersede under the lock (join inside is a considered choice): the
+        // worker's first action each iteration is the stop-flag check and it
+        // sleeps at most 10 ms per poll, so the join is bounded by ~one poll
+        // iteration (~10-20 ms) — same reasoning as joining run workers
+        // under the run slot, whose workers never lock it either. Keeping
+        // the guard held means "at most one live poller" is literally true
+        // at every instant and no second start can slip between the two
+        // spawns; the worker takes no locks at all and its final event goes
+        // through the never-blocking mpsc channel, so this cannot deadlock.
+        // The alternative (spawn first, join via drop guard afterwards)
+        // would briefly have two pollers alive and buy nothing.
+        if let Some(previous) = guard.take() {
+            previous.stop_and_join();
+        }
+        let gen = self.capture_gen.fetch_add(1, Ordering::SeqCst);
+        log("Waiting for mouse click to capture coordinates...");
+        // Never fails: on thread-spawn exhaustion this stores an inert
+        // handle and the worker reports CaptureError over the channel.
+        *guard = Some(spawn_capture(self.events.clone(), gen));
     }
 
     /// Spawn-failure teardown (review hardening): stop whatever already

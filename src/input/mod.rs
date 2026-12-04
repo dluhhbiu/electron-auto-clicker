@@ -17,12 +17,16 @@ pub mod primitives;
 // Run-loop submodules (controller rulings R7/R8): everything below pulls the
 // gated Win32 senders, so the whole set is compiled only on Windows targets.
 #[cfg(windows)]
+pub mod capture;
+#[cfg(windows)]
 pub mod clicker;
 #[cfg(windows)]
 pub mod hotkey;
 #[cfg(windows)]
 pub mod mover;
 
+#[cfg(windows)]
+pub use capture::{spawn_capture, CaptureHandle};
 #[cfg(windows)]
 pub use hotkey::{spawn_esc_hotkey, EscHotkey};
 #[cfg(windows)]
@@ -132,12 +136,42 @@ pub fn slice_sleep(total_ms: u64, stop: &AtomicBool) {
 /// Maximum slice length of [`slice_sleep`]: stop latency budget per sleep.
 const SLICE_MS: u64 = 20;
 
+/// One capture-poll iteration's outcome — the pure, host-testable port of
+/// the PowerShell loop body (`main.js:731-745`). The gated [`capture`]
+/// submodule feeds it three sampled booleans per iteration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureStep {
+    /// Neither terminal condition: keep polling, `was_pressed` updated to
+    /// the freshly sampled button state.
+    KeepWaiting { was_pressed: bool },
+    /// ESC is down — the script prints `CANCELLED` (main.js:734-737).
+    Cancelled,
+    /// Fresh left-button edge — the script prints `COORDS:x,y`
+    /// (main.js:738-743).
+    Captured,
+}
+
+/// Decide one capture-poll iteration. ESC is checked before the click edge,
+/// exactly like the script (both pressed in the same 10 ms window cancels);
+/// `was_pressed` only advances when neither terminal branch fired.
+pub fn capture_step(was_pressed: bool, lb_down: bool, esc_down: bool) -> CaptureStep {
+    if esc_down {
+        return CaptureStep::Cancelled;
+    }
+    if lb_down && !was_pressed {
+        return CaptureStep::Captured;
+    }
+    CaptureStep::KeepWaiting {
+        was_pressed: lb_down,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
-    use crate::input::{build_hybrid_batches, slice_sleep, PlanItem};
+    use crate::input::{build_hybrid_batches, capture_step, slice_sleep, CaptureStep, PlanItem};
 
     // Sample sets from the task brief: n = 3 keys, m = 2 alpha keys.
     const KEYS: [u8; 3] = [0x41, 0x30, 0x60];
@@ -375,6 +409,46 @@ mod tests {
             started.elapsed() < Duration::from_secs(1),
             "slice_sleep(5000) with a pre-raised flag took {:?}",
             started.elapsed()
+        );
+    }
+
+    /// ESC wins over a simultaneous fresh click edge — script order
+    /// (`main.js:734-743` checks escDown first).
+    #[test]
+    fn capture_step_esc_beats_fresh_click_edge() {
+        assert_eq!(capture_step(false, true, true), CaptureStep::Cancelled);
+    }
+
+    /// A left-button press while previously up is a fresh edge → Captured.
+    #[test]
+    fn capture_step_fresh_edge_captures() {
+        assert_eq!(capture_step(false, true, false), CaptureStep::Captured);
+    }
+
+    /// A button already held at sample time is NOT a fresh edge.
+    #[test]
+    fn capture_step_held_button_keeps_waiting() {
+        assert_eq!(
+            capture_step(true, true, false),
+            CaptureStep::KeepWaiting { was_pressed: true }
+        );
+    }
+
+    /// Releasing the button rearms the edge detector.
+    #[test]
+    fn capture_step_release_rearms() {
+        assert_eq!(
+            capture_step(true, false, false),
+            CaptureStep::KeepWaiting { was_pressed: false }
+        );
+    }
+
+    /// Fully idle iteration keeps waiting without changing state.
+    #[test]
+    fn capture_step_idle_keeps_waiting() {
+        assert_eq!(
+            capture_step(false, false, false),
+            CaptureStep::KeepWaiting { was_pressed: false }
         );
     }
 }

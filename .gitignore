@@ -9,3 +9,4 @@ electron-builder.yml
 builder-debug.yml
 /target
 tools/cache/
+/dist-rust/

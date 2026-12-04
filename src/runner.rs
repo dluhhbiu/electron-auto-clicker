@@ -363,6 +363,16 @@ impl Runner {
         *guard = Some(spawn_capture(self.events.clone(), gen));
     }
 
+    /// The generation id the most recent [`Runner::start_capture`] handed to
+    /// its worker (T13 wiring). `start_capture` returns `()`, so this getter
+    /// is how the UI learns the gen of the request it just made: it keeps a
+    /// copy and drops `Captured`/`CaptureCancelled` answers whose `gen`
+    /// differs — the one possible late answer of a superseded poller (see
+    /// `capture.rs`).
+    pub fn current_capture_gen(&self) -> u64 {
+        self.capture_gen.load(Ordering::SeqCst)
+    }
+
     /// Spawn-failure teardown (review hardening): stop whatever already
     /// spawned, reap it, report one [`AppEvent::Error`], and fail the start.
     /// `StartError::Busy` doubles as "not started" here — the plan's enum has

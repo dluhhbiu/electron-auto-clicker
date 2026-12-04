@@ -11,7 +11,7 @@
 
 - Файл: `target/x86_64-pc-windows-gnu/release/ClickerApp.exe` → копия в `dist-rust/ClickerApp.exe`
 - Формат: **PE32+ executable (GUI)** x86-64, для MS Windows, 11 секций (без консольного окна при запуске)
-- Размер: **3 143 168 байт ≈ 3,0 МБ** (шрифты CJK вшиты, `strip = true`)
+- Размер: **3 147 264 байт ≈ 3,0 МБ** (шрифты CJK вшиты, `strip = true`; после фикса центрированной UI-колонки — 2026-12-05)
 - Иконка: вшита через `winresource` — секция `.rsrc` присутствует (свойства exe на Windows — пункт ниже)
 - Профиль release: `lto = "fat"`, `codegen-units = 1`, `strip = true`
 - Сборка: `cargo build --release --target x86_64-pc-windows-gnu`; `cargo test --lib` — 74/74

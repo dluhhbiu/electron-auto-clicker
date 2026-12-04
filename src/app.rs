@@ -4,20 +4,15 @@
 //! click-capture flow.
 //!
 //! UI parity with the Electron renderer (`index.html`): language selector
-//! top-right, heading, three rows of green start buttons, the status line,
-//! the escape hint, the "Keys in cycle" section and the "Cursor Movement by
-//! Coordinates" section.
+//! top-right, then a whole-window-centered column — heading, three rows of
+//! green start buttons, the status line, the escape hint, the "Keys in
+//! cycle" card (max 720px) and the "Cursor Movement by Coordinates" card
+//! (~490px) — with the same top-align-plus-scroll fallback the flex column
+//! shows when the window is too small.
 
 use std::sync::mpsc::{channel, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
-
-use eframe::egui;
-use egui::{
-    style::WidgetVisuals, vec2, Color32, ComboBox, Context, CornerRadius, FontData,
-    FontDefinitions, FontFamily, FontId, Frame, Grid, Margin, RichText, ScrollArea, Shadow, Stroke,
-    TextEdit, TextStyle, Vec2, ViewportCommand,
-};
 
 use crate::coords::{
     add_coordinate, is_valid_interval, remove_coordinate, replace_coordinate, to_payload,
@@ -29,6 +24,13 @@ use crate::keys::{key_groups, key_name, ALL_KEYS};
 use crate::log::log;
 use crate::runner::{AppEvent, Mode, Runner};
 use crate::settings::{self, Config};
+
+use eframe::egui;
+use egui::{
+    style::WidgetVisuals, vec2, Color32, ComboBox, Context, CornerRadius, FontData,
+    FontDefinitions, FontFamily, FontId, Frame, Grid, Margin, Pos2, Rect, RichText, ScrollArea,
+    Shadow, Stroke, TextEdit, TextStyle, UiBuilder, Vec2, ViewportCommand,
+};
 
 // ── Palette (renderer CSS, index.html:7-271) ────────────────────────────────
 
@@ -74,20 +76,27 @@ const HEADING_MARGIN: f32 = 30.0;
 const BUTTON_GAP: f32 = 10.0;
 /// `.buttons { margin-bottom: 20px }` — between rows, and before `#status`.
 const ROW_MARGIN: f32 = 20.0;
-/// Rough height of the centered content block (heading + 3 button rows +
-/// status + hint). The flex column's `justify-content: center` needs half of
-/// the leftover height reserved above the block; egui cannot measure a block
-/// in one pass, so this is a fixed estimate (visual parity lands in the T15
-/// checklist).
-const CONTENT_HEIGHT: f32 = 310.0;
+/// `button { padding: 15px 30px }` — the mode-button footprint, re-applied in
+/// each row scope (egui 0.31 takes `button_padding` from `ui.spacing()` at
+/// widget time, so the per-row value is the one that actually governs).
+const MODE_BUTTON_PADDING: Vec2 = vec2(30.0_f32, 15.0_f32);
+/// Seed height of the centered column, used for the very first frame only
+/// (≈ heading + 3 rows + status + hint + both closed cards). The exact value
+/// is measured at the end of every frame — see `last_content_height`.
+const CONTENT_HEIGHT_SEED: f32 = 560.0;
 
 /// `.coordinate-section h2 { margin-bottom: 15px }` — also the
 /// `.coordinate-inputs { margin-bottom: 15px }` below it.
 const H2_MARGIN: f32 = 15.0;
 /// `.coordinate-section { padding: 20px }` (frame inner margin).
 const SECTION_PADDING: i8 = 20;
-/// `.coordinate-section { margin-top: 30px }` (frame outer margin).
-const SECTION_MARGIN_TOP: i8 = 30;
+/// `.coordinate-section { margin-top: 30px }` — spacing above the coords
+/// card in the centered column.
+const SECTION_MARGIN_TOP: f32 = 30.0;
+/// The coords card hugs the window content in the renderer (flex item with
+/// `width:auto`, ~470px at the default strings); a fixed strip of this width
+/// reproduces the compact centered card (the list and inputs fill it).
+const COORDS_SECTION_WIDTH: f32 = 490.0;
 /// `.coordinates-list { max-height: 200px }` — the scroll box cap.
 const LIST_MAX_HEIGHT: f32 = 200.0;
 
@@ -98,7 +107,7 @@ const KEYS_SECTION_MAX_WIDTH: f32 = 720.0;
 /// `.keys-section { margin-top: 20px }` — later rule, overrides
 /// `.coordinate-section`'s 30px (the card carries BOTH classes,
 /// index.html:301).
-const KEYS_SECTION_MARGIN_TOP: i8 = 20;
+const KEYS_SECTION_MARGIN_TOP: f32 = 20.0;
 /// `.keys-hint { margin-top: 5px }`.
 const KEYS_HINT_MARGIN: f32 = 5.0;
 /// `.keys-all-off { margin-top: 10px }`.
@@ -185,8 +194,10 @@ fn apply_theme(ctx: &Context) {
     ctx.set_visuals(egui::Visuals::light());
     ctx.style_mut(|style| {
         style.visuals.panel_fill = BG;
-        // `button { padding: 15px 30px }` (egui padding is (x, y)).
-        style.spacing.button_padding = vec2(30.0_f32, 15.0_f32);
+        // `button { padding: 15px 30px }` (egui padding is (x, y)). The mode
+        // rows re-apply [`MODE_BUTTON_PADDING`] in their own scope; the
+        // language selector overrides it with the select's 5px 10px.
+        style.spacing.button_padding = MODE_BUTTON_PADDING;
     });
 }
 
@@ -292,6 +303,82 @@ fn faded(color: Color32, alpha: f32) -> Color32 {
         scale(color.b()),
         scale(color.a()),
     )
+}
+
+// ── Centering helpers (body { display:flex; align-items:center } parity) ────
+
+/// Horizontal strip width for a centered card: `width` capped by the window
+/// (16px side margins in the overflow case), never below a usable minimum.
+fn centered_card_width(width: f32, region_width: f32) -> f32 {
+    width.min(region_width - 16.0).max(80.0)
+}
+
+/// The `.coordinate-section` / `.keys-section` card: a white rounded box with
+/// a soft shadow (`padding: 20px; border-radius: 8px; box-shadow: 0 2px 4px
+/// rgba(0,0,0,.1)`), horizontally centered at exactly `width` CSS pixels
+/// (`.keys-section { width:100%; max-width:720px }`, the coords section
+/// hugging its ~470px content — [`COORDS_SECTION_WIDTH`] approximates the
+/// rendered width).
+///
+/// Implementation note: the card is drawn into a strip that is centered by
+/// hand — `Pos2` at `(region_width - card_width) / 2` — because egui 0.31
+/// places child UIs at the cursor without honoring the parent's
+/// `cross_align` (`Ui::with_layout` → `new_child` never re-centers; only
+/// widgets and `allocate_ui` get `justify_and_align`). `Ui::scope_builder`
+/// then advances the column's cursor by the strip's ACTUAL used height, which
+/// keeps stacked cards flowing like block elements (allocating the full strip
+/// height up front would push every later card below the fold).
+///
+/// Inside the card the layout is plain left-aligned top-down, like the HTML
+/// block flow — NOT the centered column the card lives in (the parent's
+/// `cross_align: Center` would otherwise center every label inside the card).
+fn centered_card<R>(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let region = ui.available_rect_before_wrap();
+    let card_width = centered_card_width(width, region.width());
+    let strip = Rect::from_min_size(
+        Pos2::new(
+            region.left() + (region.width() - card_width) / 2.0,
+            region.top(),
+        ),
+        Vec2::new(card_width, ui.available_height()),
+    );
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(strip)
+            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+        |card_ui| {
+            Frame::new()
+                .fill(Color32::WHITE)
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(SECTION_PADDING))
+                .shadow(Shadow {
+                    offset: [0, 2],
+                    blur: 4,
+                    spread: 0,
+                    color: SECTION_SHADOW,
+                })
+                .show(card_ui, |ui| {
+                    // `.coordinate-section` is width-constrained even when its
+                    // content (a closed grid, the "No coordinates" placeholder)
+                    // hugs: force the card to the strip's full width.
+                    ui.set_min_width(ui.available_width());
+                    add(ui)
+                })
+                .inner
+        },
+    )
+    .inner
+}
+
+/// Width estimate of one [`green_button`] label: the same galley the widget
+/// builds (18px proportional, no wrap) plus the CSS padding. Used only to
+/// seed a row's width on the very first frame — the exact rendered width is
+/// measured at the end of that frame (see [`ClickerApp::centered_mode_row`]).
+fn green_button_width(ui: &egui::Ui, label: &str) -> f32 {
+    let galley =
+        ui.painter()
+            .layout_no_wrap(label.to_owned(), FontId::proportional(18.0), Color32::WHITE);
+    galley.size().x + 2.0 * MODE_BUTTON_PADDING.x
 }
 
 /// One key toggle in the grid (`button.key-btn` / `.off` / `:disabled`,
@@ -408,6 +495,20 @@ pub struct ClickerApp {
     runner: Runner,
     /// Runner event feed, drained every frame.
     event_rx: Receiver<AppEvent>,
+    /// Measured height of the centered content column, from the previous
+    /// frame. `body { justify-content: center }` needs half the leftover
+    /// height reserved above the column, but egui cannot measure a block
+    /// before drawing it, so this converges over two frames (visually
+    /// instant; the seed is [`CONTENT_HEIGHT_SEED`]). Heights ≥ the available
+    /// height mean overflow: the column top-aligns with a 24px head start
+    /// inside the frame's ScrollArea, like a scrollable flex column.
+    last_content_height: f32,
+    /// Measured widths of the three mode-button rows, from the previous
+    /// frame. The rows are centered by allocating a strip of exactly their
+    /// rendered width; like [`Self::last_content_height`] the value is
+    /// measured one frame ahead (0.0 = use the galley-based estimate, exact
+    /// from frame 2, self-correcting after a language switch).
+    mode_row_widths: [f32; 3],
 }
 
 impl ClickerApp {
@@ -445,6 +546,55 @@ impl ClickerApp {
             mode,
             Mode::ClicksInfinite | Mode::HybridInfinite | Mode::Moving
         )
+    }
+
+    /// One mode-button row as a horizontally centered group — the `.buttons`
+    /// flex row (`gap: 10px`) centered by `body { align-items: center }`.
+    ///
+    /// egui 0.31 has no working main-axis centering for a horizontal layout:
+    /// `Layout::with_main_align(Align::Center)` is a no-op there —
+    /// `Layout::next_frame_ignore_wrap` hardcodes `Align::LEFT` for left-to-right
+    /// rows (egui/src/layout.rs:621) and `Ui::with_layout`/`Ui::horizontal`
+    /// children never get cross-aligned by their parent either (the original bug
+    /// that pinned the rows to the left edge). So the row is placed the way
+    /// [`centered_card`] is: `allocate_ui_with_layout` on a strip of exactly the
+    /// row's rendered width, which the surrounding `cross_align: Center` column
+    /// centers horizontally.
+    ///
+    /// `row` indexes `mode_row_widths`: frame 1 centers within a galley-based
+    /// estimate, every later frame uses the measured width of the row drawn one
+    /// frame earlier (exact, and self-correcting after a language switch).
+    fn centered_mode_row(&mut self, ui: &mut egui::Ui, row: usize, buttons: &[(Mode, Key)]) {
+        let cached = self.mode_row_widths[row];
+        let width = if cached > 0.0 {
+            cached
+        } else {
+            buttons
+                .iter()
+                .map(|(_, key)| green_button_width(ui, t(self.lang, *key)))
+                .sum::<f32>()
+                + BUTTON_GAP * (buttons.len() - 1) as f32
+        };
+        // The strip height is irrelevant (buttons define it); content may
+        // overflow it slightly on the estimate frame without harm.
+        let response = ui.allocate_ui_with_layout(
+            vec2(width, 0.0),
+            egui::Layout::left_to_right(egui::Align::TOP),
+            |ui| {
+                // technique parity: `button { padding: 15px 30px; font-size: 18px }`.
+                ui.style_mut().spacing.button_padding = MODE_BUTTON_PADDING;
+                if let Some(style) = ui.style_mut().text_styles.get_mut(&TextStyle::Button) {
+                    style.size = 18.0;
+                }
+                for (index, (mode, key)) in buttons.iter().enumerate() {
+                    if index > 0 {
+                        ui.add_space(BUTTON_GAP);
+                    }
+                    self.mode_button(ui, *mode, *key);
+                }
+            },
+        );
+        self.mode_row_widths[row] = response.response.rect.width();
     }
 
     /// One green start button plus its start logic: label from `label_key`,
@@ -555,214 +705,196 @@ impl ClickerApp {
     /// list of points, each with a monospace position line, an interval edit
     /// field, an orange Change position button and a red Delete button.
     fn coords_section(&mut self, ui: &mut egui::Ui) {
-        // .coordinate-section: margin-top 30px, padding 20px, white card,
-        // 8px corners, soft shadow. In the renderer this div is a flex item
-        // with width:auto, so the card hugs its content and centers — the
-        // egui frame does the same inside the centered top-down layout.
-        Frame::new()
-            .outer_margin(Margin::symmetric(0, SECTION_MARGIN_TOP))
-            .inner_margin(Margin::same(SECTION_PADDING))
-            .corner_radius(CornerRadius::same(8))
-            .fill(Color32::WHITE)
-            .shadow(Shadow {
-                offset: [0, 2],
-                blur: 4,
-                spread: 0,
-                color: SECTION_SHADOW,
-            })
-            .show(ui, |ui| {
-                // h2: 18px #333.
+        // .coordinate-section: the compact white card (~470px in the
+        // renderer), horizontally centered — the margin-top 30px spacing is
+        // applied by the caller, in DOM order.
+        centered_card(ui, COORDS_SECTION_WIDTH, |ui| {
+            // h2: 18px #333.
+            ui.label(
+                RichText::new(t(self.lang, Key::CursorMovement))
+                    .size(18.0)
+                    .color(HEADING),
+            );
+            ui.add_space(H2_MARGIN);
+
+            // .coordinate-inputs row (gap: 10px).
+            ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(t(self.lang, Key::CursorMovement))
-                        .size(18.0)
-                        .color(HEADING),
+                    RichText::new(t(self.lang, Key::IntervalMs))
+                        .size(14.0)
+                        .color(LABEL),
                 );
-                ui.add_space(H2_MARGIN);
-
-                // .coordinate-inputs row (gap: 10px).
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(t(self.lang, Key::IntervalMs))
-                            .size(14.0)
-                            .color(LABEL),
-                    );
-                    ui.add_space(10.0);
-                    let _ = text_input(ui, &mut self.coord_interval_input, 100.0, 16.0);
-                    ui.add_space(10.0);
-                    // `selectCoordBtn` (index.html:715-720): idle it is the
-                    // enabled "Add point by clicking" button; while a capture
-                    // is in flight it alone is disabled and shows the waiting
-                    // text — "Click on new position..." when the request will
-                    // replace a row (index.html:694), "Click anywhere..."
-                    // otherwise (index.html:718).
-                    let (label, enabled) = if self.capture_pending {
-                        let waiting = match self.editing_index {
-                            Some(_) => Key::ClickNewPosition,
-                            None => Key::ClickAnywhere,
-                        };
-                        (t(self.lang, waiting), false)
-                    } else {
-                        (t(self.lang, Key::AddPoint), true)
+                ui.add_space(10.0);
+                let _ = text_input(ui, &mut self.coord_interval_input, 100.0, 16.0);
+                ui.add_space(10.0);
+                // `selectCoordBtn` (index.html:715-720): idle it is the
+                // enabled "Add point by clicking" button; while a capture
+                // is in flight it alone is disabled and shows the waiting
+                // text — "Click on new position..." when the request will
+                // replace a row (index.html:694), "Click anywhere..."
+                // otherwise (index.html:718).
+                let (label, enabled) = if self.capture_pending {
+                    let waiting = match self.editing_index {
+                        Some(_) => Key::ClickNewPosition,
+                        None => Key::ClickAnywhere,
                     };
-                    if flat_button(
-                        ui,
-                        label,
-                        enabled,
-                        ORANGE,
-                        ORANGE_DARK,
-                        14.0,
-                        vec2(20.0, 10.0),
-                    )
-                    .clicked()
-                    {
-                        self.begin_capture();
-                    }
-                });
-                ui.add_space(H2_MARGIN);
+                    (t(self.lang, waiting), false)
+                } else {
+                    (t(self.lang, Key::AddPoint), true)
+                };
+                if flat_button(
+                    ui,
+                    label,
+                    enabled,
+                    ORANGE,
+                    ORANGE_DARK,
+                    14.0,
+                    vec2(20.0, 10.0),
+                )
+                .clicked()
+                {
+                    self.begin_capture();
+                }
+            });
+            ui.add_space(H2_MARGIN);
 
-                // .coordinates-list: #ddd-bordered scroll box (max-height
-                // 200px; shrink-wraps below that, like CSS max-height).
-                Frame::new()
-                    .inner_margin(Margin::same(10))
-                    .corner_radius(CornerRadius::same(4))
-                    .stroke(Stroke::new(1.0_f32, LIST_BORDER))
-                    .show(ui, |ui| {
-                        ScrollArea::vertical()
-                            .max_height(LIST_MAX_HEIGHT)
-                            .show(ui, |ui| {
-                                if self.coordinates.is_empty() {
-                                    // .empty-list: centered grey placeholder.
-                                    ui.with_layout(
-                                        egui::Layout::top_down(egui::Align::Center),
-                                        |ui| {
+            // .coordinates-list: #ddd-bordered scroll box (max-height
+            // 200px; shrink-wraps below that, like CSS max-height).
+            Frame::new()
+                .inner_margin(Margin::same(10))
+                .corner_radius(CornerRadius::same(4))
+                .stroke(Stroke::new(1.0_f32, LIST_BORDER))
+                .show(ui, |ui| {
+                    ScrollArea::vertical()
+                        .max_height(LIST_MAX_HEIGHT)
+                        .show(ui, |ui| {
+                            if self.coordinates.is_empty() {
+                                // .empty-list: centered grey placeholder.
+                                ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(t(self.lang, Key::NoCoordinates))
+                                            .size(14.0)
+                                            .color(EMPTY_LIST),
+                                    );
+                                });
+                                return;
+                            }
+
+                            // Immediate-mode borrow dance: the pass below
+                            // reads the list and the row buffers, so the
+                            // state changes the widgets request are
+                            // collected and applied right after the loop.
+                            let coords = self.coordinates.clone();
+                            let mut buffers = std::mem::take(&mut self.interval_buffers);
+                            let mut commit = None;
+                            let mut delete = None;
+                            let mut reposition = None;
+                            for (index, coord) in coords.iter().enumerate() {
+                                // .coordinate-item { border-bottom } —
+                                // except on the last row.
+                                if index > 0 {
+                                    ui.separator();
+                                }
+                                let Some(buffer) = buffers.get_mut(index) else {
+                                    // Unreachable: `interval_buffers` stays
+                                    // index-aligned with `coordinates` (see
+                                    // `set_coordinates`).
+                                    continue;
+                                };
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        // index.html:667 — monospace 14px
+                                        // position line.
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "({}, {}) - {} {}ms",
+                                                coord.x,
+                                                coord.y,
+                                                t(self.lang, Key::Interval),
+                                                coord.interval
+                                            ))
+                                            .monospace()
+                                            .size(14.0),
+                                        );
+                                        // index.html:669-671 — the row's
+                                        // interval edit field.
+                                        ui.horizontal(|ui| {
                                             ui.label(
-                                                RichText::new(t(self.lang, Key::NoCoordinates))
-                                                    .size(14.0)
-                                                    .color(EMPTY_LIST),
+                                                RichText::new(t(self.lang, Key::Interval))
+                                                    .size(12.0)
+                                                    .color(LABEL),
                                             );
+                                            ui.add_space(5.0);
+                                            let response = text_input(ui, buffer, 70.0, 12.0);
+                                            // The JS input fires `change` on
+                                            // blur/Enter; an egui single-line
+                                            // field loses focus on Enter too.
+                                            if response.lost_focus() {
+                                                commit = Some((index, buffer.clone()));
+                                            }
+                                        });
+                                    });
+                                    // index.html:674-677 — the two row
+                                    // buttons, right-aligned like the flex
+                                    // row's second column.
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if flat_button(
+                                                ui,
+                                                t(self.lang, Key::Delete),
+                                                true,
+                                                RED,
+                                                RED_DARK,
+                                                12.0,
+                                                vec2(10.0, 5.0),
+                                            )
+                                            .clicked()
+                                            {
+                                                delete = Some(index);
+                                            }
+                                            ui.add_space(5.0);
+                                            // Inline style pins the plain
+                                            // orange (hover keeps it — see
+                                            // ORANGE_DARK).
+                                            if flat_button(
+                                                ui,
+                                                t(self.lang, Key::ChangePosition),
+                                                true,
+                                                ORANGE,
+                                                ORANGE,
+                                                12.0,
+                                                vec2(10.0, 5.0),
+                                            )
+                                            .clicked()
+                                            {
+                                                reposition = Some(index);
+                                            }
                                         },
                                     );
-                                    return;
-                                }
-
-                                // Immediate-mode borrow dance: the pass below
-                                // reads the list and the row buffers, so the
-                                // state changes the widgets request are
-                                // collected and applied right after the loop.
-                                let coords = self.coordinates.clone();
-                                let mut buffers = std::mem::take(&mut self.interval_buffers);
-                                let mut commit = None;
-                                let mut delete = None;
-                                let mut reposition = None;
-                                for (index, coord) in coords.iter().enumerate() {
-                                    // .coordinate-item { border-bottom } —
-                                    // except on the last row.
-                                    if index > 0 {
-                                        ui.separator();
-                                    }
-                                    let Some(buffer) = buffers.get_mut(index) else {
-                                        // Unreachable: `interval_buffers` stays
-                                        // index-aligned with `coordinates` (see
-                                        // `set_coordinates`).
-                                        continue;
-                                    };
-                                    ui.horizontal(|ui| {
-                                        ui.vertical(|ui| {
-                                            // index.html:667 — monospace 14px
-                                            // position line.
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "({}, {}) - {} {}ms",
-                                                    coord.x,
-                                                    coord.y,
-                                                    t(self.lang, Key::Interval),
-                                                    coord.interval
-                                                ))
-                                                .monospace()
-                                                .size(14.0),
-                                            );
-                                            // index.html:669-671 — the row's
-                                            // interval edit field.
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    RichText::new(t(self.lang, Key::Interval))
-                                                        .size(12.0)
-                                                        .color(LABEL),
-                                                );
-                                                ui.add_space(5.0);
-                                                let response = text_input(ui, buffer, 70.0, 12.0);
-                                                // The JS input fires `change` on
-                                                // blur/Enter; an egui single-line
-                                                // field loses focus on Enter too.
-                                                if response.lost_focus() {
-                                                    commit = Some((index, buffer.clone()));
-                                                }
-                                            });
-                                        });
-                                        // index.html:674-677 — the two row
-                                        // buttons, right-aligned like the flex
-                                        // row's second column.
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if flat_button(
-                                                    ui,
-                                                    t(self.lang, Key::Delete),
-                                                    true,
-                                                    RED,
-                                                    RED_DARK,
-                                                    12.0,
-                                                    vec2(10.0, 5.0),
-                                                )
-                                                .clicked()
-                                                {
-                                                    delete = Some(index);
-                                                }
-                                                ui.add_space(5.0);
-                                                // Inline style pins the plain
-                                                // orange (hover keeps it — see
-                                                // ORANGE_DARK).
-                                                if flat_button(
-                                                    ui,
-                                                    t(self.lang, Key::ChangePosition),
-                                                    true,
-                                                    ORANGE,
-                                                    ORANGE,
-                                                    12.0,
-                                                    vec2(10.0, 5.0),
-                                                )
-                                                .clicked()
-                                                {
-                                                    reposition = Some(index);
-                                                }
-                                            },
-                                        );
-                                    });
-                                    // .coordinate-item { padding: 8px }.
-                                    ui.add_space(8.0);
-                                }
-                                self.interval_buffers = buffers;
-                                if let Some((index, value)) = commit {
-                                    self.commit_interval(index, &value);
-                                }
-                                if let Some(index) = delete {
-                                    // index.html:682-688.
-                                    self.set_coordinates(remove_coordinate(
-                                        &self.coordinates,
-                                        index,
-                                    ));
-                                }
-                                if let Some(index) = reposition {
-                                    // index.html:689-697: mark the row, then
-                                    // request the capture (supersedes any live
-                                    // request; its stale answer is dropped by
-                                    // gen in `pump_events`).
-                                    self.editing_index = Some(index);
-                                    self.begin_capture();
-                                }
-                            });
-                    });
-            });
+                                });
+                                // .coordinate-item { padding: 8px }.
+                                ui.add_space(8.0);
+                            }
+                            self.interval_buffers = buffers;
+                            if let Some((index, value)) = commit {
+                                self.commit_interval(index, &value);
+                            }
+                            if let Some(index) = delete {
+                                // index.html:682-688.
+                                self.set_coordinates(remove_coordinate(&self.coordinates, index));
+                            }
+                            if let Some(index) = reposition {
+                                // index.html:689-697: mark the row, then
+                                // request the capture (supersedes any live
+                                // request; its stale answer is dropped by
+                                // gen in `pump_events`).
+                                self.editing_index = Some(index);
+                                self.begin_capture();
+                            }
+                        });
+                });
+        });
     }
 
     /// The "Keys in cycle" section (index.html:301-339 — the card carries
@@ -801,154 +933,125 @@ impl ClickerApp {
         let mut toggle_clicked = false;
         let mut toggled = None;
 
-        // .keys-section width: min(100%, 720px) — allocate exactly that so
-        // the card and its grids size against 720px on a maximized window.
-        let width = ui.available_width().min(KEYS_SECTION_MAX_WIDTH);
-        ui.allocate_ui(vec2(width, 0.0), |ui| {
-            // .coordinate-section card (shared class): padding 20px, white,
-            // 8px corners, soft shadow — with .keys-section's margin-top 20px.
-            Frame::new()
-                .outer_margin(Margin::symmetric(0, KEYS_SECTION_MARGIN_TOP))
-                .inner_margin(Margin::same(SECTION_PADDING))
-                .corner_radius(CornerRadius::same(8))
-                .fill(Color32::WHITE)
-                .shadow(Shadow {
-                    offset: [0, 2],
-                    blur: 4,
-                    spread: 0,
-                    color: SECTION_SHADOW,
-                })
-                .show(ui, |ui| {
-                    // .keys-header: flex row, gap 10px, 18px #333.
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(t(lang, Key::KeysInCycle))
-                                .size(18.0)
-                                .color(HEADING),
-                        );
-                        ui.add_space(BUTTON_GAP);
-                        // #keysCount — bold (`.keys-count`).
-                        ui.label(
-                            RichText::new(format!("{on_count}/{all_count}"))
-                                .size(18.0)
-                                .strong(),
-                        );
-                        // #keysToggle: margin-left:auto pins it right; disabled
-                        // while locked (keysToggle.disabled = locked,
-                        // index.html:857).
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let label = if visible {
-                                t(lang, Key::KeysHide)
-                            } else {
-                                t(lang, Key::KeysShow)
-                            };
-                            toggle_clicked = flat_button(
-                                ui,
-                                label,
-                                !locked,
-                                BLUE,
-                                BLUE_DARK,
-                                14.0,
-                                vec2(15.0, 5.0),
-                            )
+        // .keys-section: the white rounded card, horizontally centered and
+        // exactly min(720px, window) wide (see [`centered_card`]). The
+        // `.keys-section { margin-top: 20px }` spacing is applied by the
+        // caller, in DOM order.
+        centered_card(ui, KEYS_SECTION_MAX_WIDTH, |ui| {
+            // .keys-header: flex row, gap 10px, 18px #333.
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(t(lang, Key::KeysInCycle))
+                        .size(18.0)
+                        .color(HEADING),
+                );
+                ui.add_space(BUTTON_GAP);
+                // #keysCount — bold (`.keys-count`).
+                ui.label(
+                    RichText::new(format!("{on_count}/{all_count}"))
+                        .size(18.0)
+                        .strong(),
+                );
+                // #keysToggle: margin-left:auto pins it right; disabled
+                // while locked (keysToggle.disabled = locked,
+                // index.html:857).
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let label = if visible {
+                        t(lang, Key::KeysHide)
+                    } else {
+                        t(lang, Key::KeysShow)
+                    };
+                    toggle_clicked =
+                        flat_button(ui, label, !locked, BLUE, BLUE_DARK, 14.0, vec2(15.0, 5.0))
                             .clicked();
-                        });
-                    });
-                    // .keys-hint { margin-top: 5px }.
-                    ui.add_space(KEYS_HINT_MARGIN);
-                    ui.label(RichText::new(t(lang, Key::KeysHint)).size(12.0).color(HINT));
-                    if all_off {
-                        // #keysAllOff: display:block only when every key is
-                        // excluded (updateKeysCount, index.html:793-794).
-                        ui.add_space(KEYS_ALL_OFF_MARGIN);
-                        ui.label(
-                            RichText::new(t(lang, Key::KeysAllOff))
-                                .size(13.0)
-                                .color(RED_DARK),
-                        );
-                    }
-                    // .keys-grid-container { margin-top: 15px } — counted from
-                    // the warning when shown, from the hint otherwise (the JS
-                    // div is display:none, not removed).
-                    ui.add_space(KEYS_GRID_CONTAINER_MARGIN);
-                    if visible {
-                        // #keysGridContainer: #ddd border, 4px corners, 10px
-                        // padding, scrollable past 260px (max-height +
-                        // overflow-y).
-                        Frame::new()
-                            .inner_margin(Margin::same(10))
-                            .corner_radius(CornerRadius::same(4))
-                            .stroke(Stroke::new(1.0_f32, LIST_BORDER))
-                            .show(ui, |ui| {
-                                ScrollArea::vertical()
-                                    .max_height(KEYS_GRID_MAX_HEIGHT)
-                                    .show(ui, |ui| {
-                                        for (index, (label, codes)) in
-                                            groups.into_iter().enumerate()
-                                        {
-                                            // .keys-group-label: 12px #888.
-                                            ui.label(
-                                                RichText::new(t(lang, group_key(label)))
-                                                    .size(12.0)
-                                                    .color(HINT),
-                                            );
-                                            // .keys-grid: repeat(auto-fill,
-                                            // minmax(44px, 1fr)) — pack as many
-                                            // 44px columns as fit, then stretch
-                                            // them so the row fills exactly
-                                            // (the 1fr part).
-                                            let available = ui.available_width();
-                                            let columns = ((available + KEY_GRID_GAP)
-                                                / (KEY_BTN_MIN + KEY_GRID_GAP))
-                                                .floor()
-                                                .max(1.0)
-                                                as usize;
-                                            let column_width = ((available
-                                                - (columns as f32 - 1.0) * KEY_GRID_GAP)
-                                                / columns as f32)
-                                                .max(KEY_BTN_MIN);
-                                            Grid::new(label)
-                                                .spacing([KEY_GRID_GAP, KEY_GRID_GAP])
-                                                .show(ui, |ui| {
-                                                    for (position, code) in codes.iter().enumerate()
-                                                    {
-                                                        if position > 0 && position % columns == 0 {
-                                                            ui.end_row();
-                                                        }
-                                                        let on = !excluded.contains(code);
-                                                        // The Numpad group shows
-                                                        // short labels ("0", "*")
-                                                        // — the header already
-                                                        // says Numpad
-                                                        // (index.html:806-811).
-                                                        let text = if label == "kgNumpad" {
-                                                            short_numpad_label(code)
-                                                        } else {
-                                                            key_name(*code)
-                                                        };
-                                                        if key_button(
-                                                            ui,
-                                                            text,
-                                                            on,
-                                                            !locked,
-                                                            column_width,
-                                                        )
-                                                        .clicked()
-                                                        {
-                                                            toggled = Some(*code);
-                                                        }
-                                                    }
-                                                });
-                                            // .keys-group { margin-bottom: 10px },
-                                            // last-child drops it.
-                                            if index + 1 < group_count {
-                                                ui.add_space(KEY_GROUP_MARGIN);
-                                            }
-                                        }
-                                    });
-                            });
-                    }
                 });
+            });
+            // .keys-hint { margin-top: 5px }.
+            ui.add_space(KEYS_HINT_MARGIN);
+            ui.label(RichText::new(t(lang, Key::KeysHint)).size(12.0).color(HINT));
+            if all_off {
+                // #keysAllOff: display:block only when every key is
+                // excluded (updateKeysCount, index.html:793-794).
+                ui.add_space(KEYS_ALL_OFF_MARGIN);
+                ui.label(
+                    RichText::new(t(lang, Key::KeysAllOff))
+                        .size(13.0)
+                        .color(RED_DARK),
+                );
+            }
+            // .keys-grid-container { margin-top: 15px } — counted from
+            // the warning when shown, from the hint otherwise (the JS
+            // div is display:none, not removed).
+            ui.add_space(KEYS_GRID_CONTAINER_MARGIN);
+            if visible {
+                // #keysGridContainer: #ddd border, 4px corners, 10px
+                // padding, scrollable past 260px (max-height +
+                // overflow-y).
+                Frame::new()
+                    .inner_margin(Margin::same(10))
+                    .corner_radius(CornerRadius::same(4))
+                    .stroke(Stroke::new(1.0_f32, LIST_BORDER))
+                    .show(ui, |ui| {
+                        ScrollArea::vertical()
+                            .max_height(KEYS_GRID_MAX_HEIGHT)
+                            .show(ui, |ui| {
+                                for (index, (label, codes)) in groups.into_iter().enumerate() {
+                                    // .keys-group-label: 12px #888.
+                                    ui.label(
+                                        RichText::new(t(lang, group_key(label)))
+                                            .size(12.0)
+                                            .color(HINT),
+                                    );
+                                    // .keys-grid: repeat(auto-fill,
+                                    // minmax(44px, 1fr)) — pack as many
+                                    // 44px columns as fit, then stretch
+                                    // them so the row fills exactly
+                                    // (the 1fr part).
+                                    let available = ui.available_width();
+                                    let columns = ((available + KEY_GRID_GAP)
+                                        / (KEY_BTN_MIN + KEY_GRID_GAP))
+                                        .floor()
+                                        .max(1.0)
+                                        as usize;
+                                    let column_width = ((available
+                                        - (columns as f32 - 1.0) * KEY_GRID_GAP)
+                                        / columns as f32)
+                                        .max(KEY_BTN_MIN);
+                                    Grid::new(label).spacing([KEY_GRID_GAP, KEY_GRID_GAP]).show(
+                                        ui,
+                                        |ui| {
+                                            for (position, code) in codes.iter().enumerate() {
+                                                if position > 0 && position % columns == 0 {
+                                                    ui.end_row();
+                                                }
+                                                let on = !excluded.contains(code);
+                                                // The Numpad group shows
+                                                // short labels ("0", "*")
+                                                // — the header already
+                                                // says Numpad
+                                                // (index.html:806-811).
+                                                let text = if label == "kgNumpad" {
+                                                    short_numpad_label(code)
+                                                } else {
+                                                    key_name(*code)
+                                                };
+                                                if key_button(ui, text, on, !locked, column_width)
+                                                    .clicked()
+                                                {
+                                                    toggled = Some(*code);
+                                                }
+                                            }
+                                        },
+                                    );
+                                    // .keys-group { margin-bottom: 10px },
+                                    // last-child drops it.
+                                    if index + 1 < group_count {
+                                        ui.add_space(KEY_GROUP_MARGIN);
+                                    }
+                                }
+                            });
+                    });
+            }
         });
 
         // keysToggle click (index.html:839-842): toggle the container. Cannot
@@ -1123,6 +1226,10 @@ pub fn run() -> eframe::Result<()> {
                 interval_buffers: Vec::new(),
                 runner,
                 event_rx,
+                last_content_height: CONTENT_HEIGHT_SEED,
+                // Frame 1 centers each row on the galley estimate; the
+                // measured widths take over from frame 2.
+                mode_row_widths: [0.0; 3],
             }))
         }),
     )
@@ -1139,63 +1246,103 @@ impl eframe::App for ClickerApp {
         }
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            // .lang-selector: pinned to the top-right corner.
+            // .lang-selector (`position:absolute; top:10px; right:15px`): a
+            // right-aligned row pinned ABOVE the scroll area, so like the
+            // absolute div it never scrolls away and never takes part in the
+            // column's vertical centering. The white frame with a 1px #ccc
+            // border and 4px corners is the `.lang-selector select` look
+            // (padding: 5px 10px; font-size: 14px; background: #fff).
             ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                self.language_selector(ui);
+                ui.style_mut().spacing.button_padding = vec2(10.0_f32, 5.0_f32);
+                Frame::new()
+                    .fill(Color32::WHITE)
+                    .stroke(Stroke::new(1.0_f32, INPUT_BORDER))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
+                        self.language_selector(ui);
+                    });
             });
 
-            ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
-                // The body is a 100vh flex column with justify-content:center;
-                // reserve half the leftover height above the block (see
-                // CONTENT_HEIGHT for why this is an estimate).
-                ui.add_space(((ui.available_height() - CONTENT_HEIGHT) / 2.0).max(0.0));
+            // body { height:100vh; display:flex; flex-direction:column;
+            // align-items:center; justify-content:center }: reserve half the
+            // leftover height above the column. egui cannot measure a block
+            // before drawing it, so the reserve comes from the PREVIOUS
+            // frame's measured height (converges after one frame). Once the
+            // column no longer fits, the flex column top-aligns with ~24px
+            // of headroom and the ScrollArea below provides the overflow
+            // scrolling (the body's implicit overflow behavior).
+            let available = ui.available_height();
+            let top_pad = if self.last_content_height >= available {
+                24.0_f32
+            } else {
+                (available - self.last_content_height) / 2.0
+            };
+            ScrollArea::vertical().show(ui, |ui| {
+                ui.add_space(top_pad);
 
-                // h1: 24px #333.
-                ui.label(
-                    RichText::new(t(self.lang, Key::Title))
-                        .heading()
-                        .size(24.0)
-                        .color(HEADING),
-                );
-                ui.add_space(HEADING_MARGIN);
-
-                // Row 1 — clicks; row 2 — click+keys; row 3 — mover.
-                ui.horizontal(|ui| {
-                    self.mode_button(ui, Mode::Clicks, Key::Clicks10sec);
-                    ui.add_space(BUTTON_GAP);
-                    self.mode_button(ui, Mode::ClicksInfinite, Key::ClicksEsc);
-                });
-                ui.add_space(ROW_MARGIN);
-                ui.horizontal(|ui| {
-                    self.mode_button(ui, Mode::Hybrid, Key::ClickKeys10sec);
-                    ui.add_space(BUTTON_GAP);
-                    self.mode_button(ui, Mode::HybridInfinite, Key::ClickKeysEsc);
-                });
-                ui.add_space(ROW_MARGIN);
-                ui.horizontal(|ui| {
-                    self.mode_button(ui, Mode::Moving, Key::StartMovingMouse);
-                });
-
-                // #status: 16px #666, margin-top 20px.
-                ui.add_space(ROW_MARGIN);
-                ui.label(RichText::new(self.status_text()).size(16.0).color(STATUS));
-                if self.escape_hint {
-                    // .escape-hint: 14px #888, margin-top 10px — only while an
-                    // unlimited (or mover) run is live.
-                    ui.add_space(10.0);
+                let column = ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+                    // h1: 24px #333.
                     ui.label(
-                        RichText::new(t(self.lang, Key::PressEscToStop))
-                            .size(14.0)
-                            .color(HINT),
+                        RichText::new(t(self.lang, Key::Title))
+                            .heading()
+                            .size(24.0)
+                            .color(HEADING),
                     );
-                }
+                    ui.add_space(HEADING_MARGIN);
 
-                // .keys-section: the DOM order has it BEFORE the coordinate
-                // section (index.html:301 vs 341) — "Keys in cycle" first,
-                // coordinates second.
-                self.keys_section(ui);
-                // .coordinate-section (index.html:341).
-                self.coords_section(ui);
+                    // Row 1 — clicks; row 2 — click+keys; row 3 — mover.
+                    // Each row is one centered group (see
+                    // [`ClickerApp::centered_mode_row`]).
+                    self.centered_mode_row(
+                        ui,
+                        0,
+                        &[
+                            (Mode::Clicks, Key::Clicks10sec),
+                            (Mode::ClicksInfinite, Key::ClicksEsc),
+                        ],
+                    );
+                    ui.add_space(ROW_MARGIN);
+                    self.centered_mode_row(
+                        ui,
+                        1,
+                        &[
+                            (Mode::Hybrid, Key::ClickKeys10sec),
+                            (Mode::HybridInfinite, Key::ClickKeysEsc),
+                        ],
+                    );
+                    ui.add_space(ROW_MARGIN);
+                    self.centered_mode_row(ui, 2, &[(Mode::Moving, Key::StartMovingMouse)]);
+
+                    // #status: 16px #666, margin-top 20px.
+                    ui.add_space(ROW_MARGIN);
+                    ui.label(RichText::new(self.status_text()).size(16.0).color(STATUS));
+                    if self.escape_hint {
+                        // .escape-hint: 14px #888, margin-top 10px — only while an
+                        // unlimited (or mover) run is live.
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new(t(self.lang, Key::PressEscToStop))
+                                .size(14.0)
+                                .color(HINT),
+                        );
+                    }
+
+                    // .keys-section { margin-top: 20px } — the DOM order has
+                    // the keys card BEFORE the coordinate card (index.html:301
+                    // vs 341): "Keys in cycle" first, coordinates second.
+                    ui.add_space(KEYS_SECTION_MARGIN_TOP);
+                    self.keys_section(ui);
+                    // .coordinate-section { margin-top: 30px }
+                    // (index.html:341).
+                    ui.add_space(SECTION_MARGIN_TOP);
+                    self.coords_section(ui);
+                });
+
+                // Feed the next frame's `justify-content:center` reserve with
+                // the height this column actually used (two-frame trick, see
+                // `last_content_height`).
+                self.last_content_height = column.response.rect.height();
             });
         });
 

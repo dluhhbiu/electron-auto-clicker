@@ -9,7 +9,8 @@
 //! Coordinates" section.
 
 use std::sync::mpsc::{channel, Receiver};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use egui::{
@@ -135,6 +136,14 @@ const SECTION_SHADOW: Color32 = Color32::from_black_alpha(26);
 /// Poll interval for the runner event channel while a run is live (the mpsc
 /// channel cannot wake the egui event loop; idle frames stay event-driven).
 const REPAINT_POLL_MS: u64 = 100;
+
+/// Upper bound for waiting out a just-stopped run's workers on app close
+/// before releasing the keys. Workers bail within one cycle of the shared
+/// stop flag — hybrid ≤50 ms (the four plain `Sleep`s of one `smash`),
+/// mouse-only ≈ instantly (tight loop), mover ≤20 ms (one `slice_sleep`
+/// slice) — and the joiner clears `busy` ~5 ms after both are gone, so
+/// 150 ms is ~3× the worst case. See `on_exit` for why the wait exists.
+const EXIT_RELEASE_WAIT_MS: u64 = 150;
 
 // ── Fonts ───────────────────────────────────────────────────────────────────
 
@@ -1208,8 +1217,23 @@ impl eframe::App for ClickerApp {
     // harmless. eframe 0.31 has no on_close_event — on_exit is its shutdown
     // hook (documented API adaptation; the trait's on_close_event mention in
     // the docstring is stale).
+    //
+    // Ordering matters inside the stop→release pair. The hybrid smash does
+    // NOT poll the stop flag mid-cycle (the 15/10/15/10 plain sleeps are the
+    // Bongo Cat timing contract), so a worker stopped mid-`smash` can still
+    // fire ONE more press batch up to ~40 ms after stop() — releasing the
+    // keys immediately would leave that batch pressed forever, because the
+    // process exits before the worker's release batches run. The old app got
+    // this ordering for free: its close handler ran `taskkill` on the clicker
+    // process BEFORE the release script (main.js:46-57). So: stop(), then
+    // wait (bounded) for the runners to actually finish, and only then
+    // release. A double release is harmless — every event is a plain KEYUP.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.runner.stop();
+        let deadline = Instant::now() + Duration::from_millis(EXIT_RELEASE_WAIT_MS);
+        while self.runner.is_busy() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
         release_all_keys();
     }
 }

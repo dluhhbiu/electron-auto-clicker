@@ -67,7 +67,7 @@ CI (`.github/workflows/rust.yml`) runs the same set on ubuntu-latest with the pi
 ## Git & Release
 
 - NEVER commit or push without explicit owner permission.
-- Release flow: build release exe → refresh `dist-rust/` copy + `docs/parity-checklist.md` build facts → owner runs the parity checklist on real Windows → publish via `gh release create` with the notes prepared in the release description (substitute the measured RAM), only on the owner's order.
+- Release flow: build release exe → refresh `dist-rust/` copy + `docs/parity-checklist.md` build facts → **hand the owner the full checklist from `docs/parity-checklist.md` and wait for them to complete it on real Windows** (the windows-gated code is not covered by automated tests — this manual pass IS the release gate) → publish via `gh release create` with the notes prepared in the release description (substitute the measured RAM), only on the owner's order.
 
 ## Debugging
 

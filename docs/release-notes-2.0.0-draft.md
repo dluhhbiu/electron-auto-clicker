@@ -1,12 +1,11 @@
-> **DRAFT — DO NOT PUBLISH.** Release notes for v2.0.0. Publish only after the
-> owner confirms the parity checklist on real Windows (`docs/parity-checklist.md`).
+> **PUBLISHED as [v2.0.0](https://github.com/dluhhbiu/electron-auto-clicker/releases/tag/v2.0.0) on 2026-12-05** (parity checklist confirmed by the owner on real Windows).
 
 ### 🦀 Rewritten in Rust
 
 ClickerApp 2.0.0 is a ground-up rewrite of the auto clicker from Electron/PowerShell to native Rust (egui + SendInput). Same features, same look, same muscle memory — one native executable.
 
 - **Single portable `ClickerApp.2.0.0.exe`, ~3 MB** (was ~84 MB installed Electron runtime) — fonts for all 6 languages are embedded, no DLLs, no installation
-- **RAM: ~40–80 MB (estimate — measure the actual value in Task Manager after a ~1 min hybrid run, per the parity checklist; substitute the real figure before publish)** (was 300–400 MB with Electron + PowerShell child processes)
+- **RAM: ~36 MB measured in Task Manager** (was 300–400 MB with Electron + PowerShell child processes)
 - Feature parity with 1.x: 5 modes (clicker / hybrid × timed / until-ESC, move-with-click), global ESC stop, click-to-capture coordinates with patrol, 86-key toggle grid, 6 UI languages, per-run key exclusions
 
 ### 🔒 Security

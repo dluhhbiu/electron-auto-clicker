@@ -65,14 +65,21 @@ pub fn send_batch(batch: &Batch) -> u32 {
     unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) }
 }
 
-/// One mouse click: LEFTDOWN → 20 ms → LEFTUP → 10 ms — the timed contract of
-/// the C# `MouseClicker` cycle (plain `thread::sleep`s, not spin waits).
+/// One mouse click: LEFTDOWN → 31 ms → LEFTUP → 16 ms.
+///
+/// The literal C# source says `Sleep(20)` / `Sleep(10)`, but .NET quantizes
+/// sleeps UP to the 15.625 ms system timer tick: `Sleep(20)` actually waits
+/// ~31.25 ms and `Sleep(10)` ~15.625 ms — a ~46.9 ms click period. Rust's
+/// `thread::sleep` is high-resolution, so the literal 20/10 produced a ~30 ms
+/// period (~333 clicks / 10 s) that Bongo Cat's input processing aliased,
+/// registering only a fraction of the clicks. These constants replicate the
+/// OBSERVED legacy cadence on Windows, not the source literals.
 pub fn click_once() {
     // SAFETY: constant flag arguments, no pointers involved.
     unsafe { mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0) };
-    thread::sleep(Duration::from_millis(20));
+    thread::sleep(Duration::from_millis(31));
     unsafe { mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0) };
-    thread::sleep(Duration::from_millis(10));
+    thread::sleep(Duration::from_millis(16));
 }
 
 /// Move the cursor to screen coordinates; `true` on success (the C# port

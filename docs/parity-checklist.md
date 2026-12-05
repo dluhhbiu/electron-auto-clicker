@@ -1,116 +1,121 @@
-# Чек-лист паритета — ClickerApp 2.0.0 (Rust)
+# ClickerApp Release Checklist — Manual Verification on Real Windows Before Publishing
 
-Ручная проверка владельцем на **реальной Windows** перед публикацией релиза.
-Каждый пункт = одно действие. Отмечайте по ходу; релиз публикуется только после
-полного подтверждения (см. план: T16 gated on owner).
+Standing release checklist: manual verification by the owner on **real Windows**
+before publishing a release. Each item is one action. A release is published
+only after full confirmation.
 
-## Сборка
+**Status: v2.0.0 passed the full checklist on 2026-12-05** (owner, real
+Windows). Below are the recorded facts from that run; for the next release the
+items are checked again.
 
-Факты о собранном файле (зафиксировано при финальной пересборке в WSL, 2026-12-05,
-после fix-волны финального ревью):
+## Build
 
-- Файл: `target/x86_64-pc-windows-gnu/release/ClickerApp.exe` → копия в `dist-rust/ClickerApp.exe`
-- Формат: **PE32+ executable (GUI)** x86-64, для MS Windows, 11 секций (без консольного окна при запуске)
-- Размер: **3 254 784 байт ≈ 3,1 МБ** (шрифты CJK вшиты, `strip = true`; после фиксов центрированной колонки, иконки окна и стабильных скроллбаров — 2026-12-05)
-- Иконка: вшита через `winresource` — секция `.rsrc` присутствует (свойства exe на Windows — пункт ниже)
-- Профиль release: `lto = "fat"`, `codegen-units = 1`, `strip = true`
-- Сборка: `cargo build --release --target x86_64-pc-windows-gnu`; `cargo test --lib` — 74/74
+Facts about the built file (recorded during the final rebuild in WSL,
+2026-12-05, after the final review fix wave):
 
-## Первый запуск и портативность
+- File: `target/x86_64-pc-windows-gnu/release/ClickerApp.exe` → copy in `dist-rust/ClickerApp.exe`
+- Format: **PE32+ executable (GUI)** x86-64, for MS Windows, 11 sections (no console window at launch)
+- Size: **3 254 784 bytes ≈ 3.1 MB** (CJK fonts embedded, `strip = true`; after the centered-column, window-icon and stable-scrollbar fixes — 2026-12-05)
+- Icon: embedded via `winresource` — the `.rsrc` section is present (exe properties on Windows — item below)
+- Release profile: `lto = "fat"`, `codegen-units = 1`, `strip = true`
+- Build: `cargo build --release --target x86_64-pc-windows-gnu`; `cargo test --lib` — 74/74
 
-- [ ] Скопировать exe в пустую папку → двойной клик → приложение запускается без ошибок про DLL (нет внешних зависимостей).
-- [ ] Окно приложения открывается в старой теме (светлый фон, зелёные/синие/оранжевые кнопки) — без чёрного консольного окна рядом.
-- [ ] Иконка exe в Проводнике и в заголовке окна — старая (вшита через `.rsrc`).
+## First launch and portability
 
-## 5 режимов (timed ~10 сек, статусы)
+- [ ] Copy the exe into an empty folder → double-click → the app starts without DLL errors (no external dependencies).
+- [ ] The app window opens in the old theme (light background, green/blue/orange buttons) — with no black console window next to it.
+- [ ] The exe icon in Explorer and in the window title bar is the old one (embedded via `.rsrc`).
 
-- [ ] «Начать кликать (10 сек)» → клики идут ~10 сек; в конце статус «Готово! Клики завершены.»
-- [ ] «Начать кликать (до ESC)» → клики до остановки; после ESC статус «Клики остановлены.»
-- [ ] «Начать гибрид (10 сек)» → цикл мышь+клавиши ~10 сек; статус «Готово! Клики завершены.»
-- [ ] «Начать гибрид (до ESC)» → до ESC; после ESC статус «Клики остановлены.»
-- [ ] «Начать перемещение мыши с кликом» (координаты заданы) → курсор идёт по точкам с кликами; после ESC статус «Клики остановлены.» (НЕ «Готово!» — починенный баг старой версии).
-- [ ] В начале каждого прогона статус вида «…(нажмите ESC для остановки)» / «Клики + клавиши 10 секунд…».
-- [ ] Ошибка не «висит»: ввести в координатах невалидный интервал → сообщение показывается, значение не применяется (правка строки откатывается; сам прогон тут ни при чём — правится только строка).
+## 5 modes (timed ~10 s, statuses)
 
-## ESC (глобально, фокус в другом окне)
+- [ ] "Clicks (10 sec)" → clicking runs for ~10 s; at the end the status shows "Done! Clicking complete."
+- [ ] "Clicks until ESC" → clicking until stopped; after ESC the status shows "Clicking stopped."
+- [ ] "Click+Keys (10 sec)" → the mouse+keys cycle runs for ~10 s; status "Done! Clicking complete."
+- [ ] "Click+Keys until ESC" → until ESC; after ESC the status shows "Clicking stopped."
+- [ ] "Start moving mouse with click" (coordinates set) → the cursor walks the points with clicks; after ESC the status shows "Clicking stopped." (NOT "Done!" — a bug of the old version, fixed).
+- [ ] At the start of each run a running status is shown, e.g. "Clicking... (press ESC to stop)" / "Clicks + keys for 10 seconds...".
+- [ ] An error does not hang around: enter an invalid interval in the coordinates → the message is shown and the value is not applied (the row edit reverts; the run itself is unrelated — only the row is edited).
 
-- [ ] Кликер 10 сек: кликнуть в Блокнот, нажать ESC → клики останавливаются.
-- [ ] Кликер до ESC: ESC из чужого окна → остановка.
-- [ ] Гибрид 10 сек: ESC из чужого окна → остановка (клавиши не остаются зажатыми).
-- [ ] Гибрид до ESC: ESC из чужого окна → остановка.
-- [ ] Мовер: ESC из чужого окна → курсор останавливается, статус «Клики остановлены.».
-- [ ] ESC при открытом селекторе языка → записать фактическое поведение (известный нюанс T12, см. конец).
+## ESC (global, focus in another window)
 
-## Связка «кликер патрулирует координаты»
+- [ ] Clicker 10 s: click into Notepad, press ESC → clicking stops.
+- [ ] Clicker until ESC: ESC from another window → stop.
+- [ ] Hybrid 10 s: ESC from another window → stop (no keys left pressed).
+- [ ] Hybrid until ESC: ESC from another window → stop.
+- [ ] Mover: ESC from another window → the cursor stops, status "Clicking stopped."
+- [ ] ESC while the language selector is open → record the actual behavior (known nuance T12, see the end).
 
-- [ ] Захватить 2–3 точки; запустить «Начать кликать (10 сек)» → курсор ходит по точкам (мовер без кликов) поверх кликов; по завершении timed курсор перестаёт двигаться (мовер гаснет).
+## "Clicker patrols the coordinates" coupling
 
-## Capture (координаты)
+- [ ] Capture 2–3 points; start "Clicks (10 sec)" → the cursor walks the points (mover without clicks) on top of the clicking; when the timed run ends the cursor stops moving (the mover shuts down).
 
-- [ ] «Кликните в любом месте» (add point by clicking) → клик по экрану добавляет строку с координатами.
-- [ ] «Изменить позицию» у существующей строки → следующий клик обновляет координаты этой строки.
-- [ ] ESC во время захвата → тихая отмена: без сообщений, строка не меняется.
-- [ ] Правка интервала на невалидное значение («abc», отрицательное) → сообщение, значение не сохраняется.
-- [ ] Delete строки → строка исчезает; проверить, куда встаёт фокус (известный нюанс T13, см. конец).
+## Capture (coordinates)
 
-## Сетка клавиш («Keys in cycle»)
+- [ ] "Add point by clicking" → a click on the screen adds a row with coordinates.
+- [ ] "Change position" on an existing row → the next click updates that row's coordinates.
+- [ ] ESC during capture → silent cancel: no messages, the row is unchanged.
+- [ ] Editing the interval to an invalid value ("abc", a negative number) → message, the value is not saved.
+- [ ] Delete a row → the row disappears; check where focus lands (known nuance T13, see the end).
 
-- [ ] Клик по клавише → тоггл: выключенная зачёркнута, счётчик N/86 меняется.
-- [ ] Выключить все → появляется предупреждение «Все клавиши выключены…».
-- [ ] Во время прогона сетка заблокирована и свёрнута; после прогона — восстановлена и разблокирована.
-- [ ] Show/Hide — сетка сворачивается и разворачивается.
-- [ ] Перезапустить приложение → тогглы сохранились (персистентность между запусками).
-- [ ] Numpad-клавиши подписаны коротко: Numpad0…Numpad9.
+## Key grid ("Keys in cycle")
 
-## i18n (6 языков, без квадратов)
+- [ ] Click a key → toggle: a disabled key is struck through, the N/86 counter changes.
+- [ ] Turn everything off → the "All keys are off — only clicks will be sent" warning appears.
+- [ ] During a run the grid is locked and collapsed; after the run it is restored and unlocked.
+- [ ] Show/Hide — the grid collapses and expands.
+- [ ] Restart the app → the toggles persisted (persistence across launches).
+- [ ] Numpad keys are labeled short: Numpad0…Numpad9.
 
-- [ ] Селектор: English → UI на английском, шрифты ровные.
-- [ ] Селектор: 中文 → весь UI по-китайски, НИ ОДНОГО квадрата «□».
-- [ ] Селектор: Español → без квадратов.
-- [ ] Селектор: Français → без квадратов.
-- [ ] Селектор: Русский → без квадратов.
-- [ ] Селектор: 한국어 → весь UI по-корейски, НИ ОДНОГО квадрата «□».
-- [ ] Выбранный язык сохраняется между запусками приложения.
+## i18n (6 languages, no tofu)
 
-## Bongo Cat живой
+- [ ] Selector: English → UI in English, fonts are clean.
+- [ ] Selector: 中文 → the whole UI in Chinese, NOT A SINGLE "□" box.
+- [ ] Selector: Español → no boxes.
+- [ ] Selector: Français → no boxes.
+- [ ] Selector: Русский → no boxes.
+- [ ] Selector: 한국어 → the whole UI in Korean, NOT A SINGLE "□" box.
+- [ ] The selected language persists across app launches.
 
-- [ ] F и R по умолчанию выключены (зачёркнуты в сетке); при гибрид-прогоне кот не вращается и не переворачивается.
-- [ ] Включить F и R тумблерами → в гибрид-режиме игра получает F/R (реакция кота при включённых — ожидаема).
-- [ ] F1–F12 в сетке отсутствуют как класс — прийти в игру не могут никогда, даже при включении всего.
+## Bongo Cat alive
 
-## Настройки и лог
+- [ ] F and R are off by default (struck through in the grid); during a hybrid run the cat does not spin or flip.
+- [ ] Turn F and R on via the toggles → in hybrid mode the game receives F/R (a cat reaction with them enabled is expected).
+- [ ] F1–F12 are absent from the grid as a class — they can never reach the game, even with everything enabled.
 
-- [ ] После первого запуска создан `%LOCALAPPDATA%\ClickerApp\config.json`.
-- [ ] После timed-прогона в `%LOCALAPPDATA%\ClickerApp\clicker.log` появились записи.
+## Settings and log
 
-## Закрытие окна
+- [ ] After the first launch `%LOCALAPPDATA%\ClickerApp\config.json` is created.
+- [ ] After a timed run, entries appear in `%LOCALAPPDATA%\ClickerApp\clicker.log`.
 
-- [ ] Запустить гибрид до ESC и закрыть окно приложения посреди прогона → процесс завершился полностью; в игре не осталось зажатых клавиш (проверить Shift и буквы).
+## Closing the window
 
-## DPI (масштабированный экран)
+- [ ] Start "Click+Keys until ESC" and close the app window mid-run → the process exited completely; no keys remain pressed in the game (check Shift and the letters).
 
-- [ ] При масштабе 125–150%: захватить точки, затем кликер-режим → клики попадают в те же точки, что были захвачены. Числа координат могут отличаться от старой версии — задокументировано (см. ниже).
+## DPI (scaled display)
 
-## RAM (факт для релиз-нотес)
+- [ ] At 125–150% scaling: capture points, then run a clicker mode → clicks land on the same points that were captured. Coordinate numbers may differ from the old version — documented (see below).
 
-- [ ] Запустить гибрид-прогон на ~1 мин, открыть Task Manager → замерить память процесса `ClickerApp.exe` → записать фактическое значение сюда: ______ МБ (в `docs/release-notes-2.0.0-draft.md` пока стоит оценка — при публикации подставить замер).
+## RAM (fact for the release notes)
 
-## Известные нюансы (не блокеры, зафиксировать факт)
+- [ ] Measure the `ClickerApp.exe` process memory in Task Manager after a ~1 min hybrid run → substitute the fact into the release description when publishing (v2.0.0 measurement: **36 MB**, 2026-12-05).
 
-- **Каденс кликов (mouse-only)**: инъекции идут с .NET-квантованным каденсом легаси (нажатие ~31 мс, отпускание ~16 мс, ≈210 инъекций за 10 с), а не с литеральными 20/10 мс из C#-исходника — на высокоточном таймере Rust_literal 20/10 давал 33 клика/с, которые игра теряла (регистрировала ~6%). Ожидание в игре: счётчик кликов за 10-секундный прогон ≈ 190–210, как у Electron-версии.
+## Known nuances (not blockers, record the fact)
 
-1. **ESC vs селектор языка (T12).** Поведение ESC при открытом выпадающем списке
-   языка в egui не было проверено автоматически. Если при открытом попапе ESC
-   закрывает попап, а не останавливает прогон (или наоборот) — записать, что
-   происходит; решение о guard — в T16.
-2. **Фокус после delete строки (T13).** egui восстанавливает фокус автоматически;
-   проверить, что после удаления строки ввод в списке не «ломается» (можно ли
-   сразу править соседнюю строку).
-3. **DPI-числа.** Старая версия была DPI-unaware (координаты через PowerShell-процессы),
-   новая — per-monitor-aware (дефолт winit). На экранах 125–150% числа координат
-   другие, но клики самосогласованы и попадают в те же физические точки. Это
-   принятое решение из спеки, не баг.
-4. **OpenGL.** Требуется OpenGL 2.0+. Через RDP/VM без GL приложение не
-   запустится — задокументированное ограничение, в чек-лист не входит.
-5. **Чистый старт настроек.** Настройки старой (Electron) версии НЕ переносятся:
-   `config.json` создаётся с нуля в `%LOCALAPPDATA%\ClickerApp\`.
+- **Click cadence (mouse-only)**: injections follow the legacy .NET-quantized cadence (press ~31 ms, release ~16 ms, ≈210 injections per 10 s), not the literal 20/10 ms from the C# source — with a high-resolution timer, the Rust literal 20/10 produced 33 clicks/s, which the game lost (it registered ~6%). Expected in-game: the click counter for a 10-second run ≈ 190–210, same as the Electron version.
+
+1. **ESC vs the language selector (T12).** ESC behavior with the language
+   dropdown open in egui was not verified automatically. If ESC with the popup
+   open closes the popup instead of stopping the run (or vice versa) — record
+   what happens; the guard decision was planned for T16.
+2. **Focus after deleting a row (T13).** egui restores focus automatically;
+   check that after deleting a row, input in the list does not "break" (can the
+   neighboring row be edited right away).
+3. **DPI numbers.** The old version was DPI-unaware (coordinates via
+   PowerShell processes), the new one is per-monitor-aware (the winit default).
+   On 125–150% displays the coordinate numbers differ, but clicks are
+   self-consistent and land on the same physical points. This is a decision
+   from the spec, not a bug.
+4. **OpenGL.** OpenGL 2.0+ is required. Over RDP / in a VM without GL the app
+   will not start — a documented limitation, not part of the checklist.
+5. **Clean settings start.** Settings from the old (Electron) version are NOT
+   migrated: `config.json` is created from scratch in `%LOCALAPPDATA%\ClickerApp\`.

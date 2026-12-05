@@ -8,7 +8,8 @@
 //!   stops and joins the previous worker before spawning a new one. The old
 //!   PowerShell process was `taskkill`-ed with its output dropped
 //!   (main.js:80-85); here the stop flag makes the worker exit silently — a
-//!   superseded worker never sends an event.
+//!   superseded worker sends no further events, though a single answer already
+//!   in flight can still race out; the UI drops it by `gen`.
 //! - the script's `COORDS:x,y` / `CANCELLED` stdout lines were regex-parsed
 //!   by main.js:760-771; the worker instead sends
 //!   [`AppEvent::Captured`](crate::runner::AppEvent::Captured) /

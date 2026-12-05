@@ -1,6 +1,6 @@
 # Auto Clicker for Windows
 
-A simple application for automatic left mouse button clicking over a specified duration. Supports three modes: clicks only, hybrid mode (click + keyboard), and mouse move with click.
+A native Rust application for automatic left mouse button clicking over a specified duration. Supports three modes: clicks only, hybrid mode (click + keyboard), and mouse move with click. Single portable executable — no installation, no runtime dependencies.
 
 Works great with [Bongo Cat](https://store.steampowered.com/app/3419430/Bongo_Cat/):
 
@@ -19,12 +19,13 @@ Works great with [Bongo Cat](https://store.steampowered.com/app/3419430/Bongo_Ca
 ### Requirements
 
 - Windows 10 or later
+- OpenGL 2.0+ (any normal desktop; will not start over RDP / VMs without GPU acceleration)
 - Internet connection only for downloading
 
 ### Quick Start
 
-1. [Download the latest release](https://github.com/dluhhbiu/electron-auto-clicker/releases) (.exe file)
-2. Run the downloaded file
+1. [Download the latest release](https://github.com/dluhhbiu/electron-auto-clicker/releases) (`ClickerApp.<version>.exe`, ~3 MB)
+2. Run the downloaded file — no installation needed
 3. Press the button to start
 4. Move the cursor to the desired location
 
@@ -34,7 +35,7 @@ Works great with [Bongo Cat](https://store.steampowered.com/app/3419430/Bongo_Ca
 
 - Press "Clicks (10 sec)" or "Clicks until ESC"
 - The application will click the left mouse button
-- Each click takes ~30 ms
+- Each click takes ~50 ms
 
 #### 2. Hybrid Mode (click + keyboard)
 
@@ -55,8 +56,11 @@ Works great with [Bongo Cat](https://store.steampowered.com/app/3419430/Bongo_Ca
 
 - All buttons become disabled while running
 - The "Keys in cycle" grid is locked and collapsed while a run is active; key changes apply from the next run
-- Press `ESC` to stop infinite modes
-- All logs are displayed in the application console (F12)
+- Press `ESC` (even when another window is focused) to stop infinite modes
+- Key toggles and UI language persist between launches (`%LOCALAPPDATA%\ClickerApp\config.json`)
+- A technical log is written to `%LOCALAPPDATA%\ClickerApp\clicker.log`
+
+**Note for 1.x users:** settings are stored in a new location and are not migrated — the first launch of 2.0 starts fresh (re-toggle keys and language once).
 
 ### Security
 
@@ -68,38 +72,40 @@ The application does not require administrator privileges, does not modify syste
 
 ### Requirements
 
-- Node.js 16+ [download here](https://nodejs.org/)
-- npm (installed with Node.js)
+- Rust stable ([rustup](https://rustup.rs/); asdf users — the repo pins `rust 1.100.1` in `.tool-versions`)
+- For cross-compiling the Windows exe from Linux/WSL: `rustup target add x86_64-pc-windows-gnu` and `gcc-mingw-w64-x86-64` (`sudo apt-get install gcc-mingw-w64-x86-64`)
 - Git (optional)
 
-### Install Dependencies
+### Verify
 
 ```bash
-npm install
+cargo fmt --check
+cargo test --lib        # host-testable suite (pure logic + invariants)
+cargo clippy --lib -- -D warnings
+cargo check --target x86_64-pc-windows-gnu
 ```
 
-### Run in Development Mode
+Note: plain `cargo test` (without `--lib`) fails on Linux **by design** — the binary target carries a Windows-only `compile_error!` gate.
+
+### Build the Windows Executable
 
 ```bash
-npm start
+cargo build --release --target x86_64-pc-windows-gnu
 ```
 
-### Build Executable
+The output file is `target/x86_64-pc-windows-gnu/release/ClickerApp.exe` (~3 MB, single portable binary, icon and fonts embedded).
 
-For Windows:
+### Architecture
 
-```bash
-npm install --save-dev electron-builder
-npm run build-win
-```
+Single process, no Electron, no PowerShell:
 
-The output file will be in the `dist/` folder.
+- **Pure logic** (host-tested with `cargo test --lib`): `keys.rs` (key universe + Bongo Cat invariants), `coords.rs` (coordinate list + sanitization), `i18n.rs` (6 languages), `settings.rs` (`config.json` restore semantics)
+- **Input engine** (`src/input/`, Windows-gated): `primitives.rs` (SendInput hybrid batches, mouse click, release-all), `clicker.rs`, `mover.rs`, `capture.rs` (click-to-coordinates), `hotkey.rs` (global ESC)
+- **Runner** (`runner.rs`): run modes on worker threads with cooperative stop; exactly-one final event per run
+- **UI** (`app.rs`): egui/eframe (glow backend); **fonts**: committed glyph subsets in `fonts/` (regenerate with `tools/make-font-subsets.py`)
+- **CI**: `.github/workflows/rust.yml` — fmt, clippy, tests, windows-target check
 
-## Architecture
-
-- **Main Process**: main.js - manages PowerShell processes
-- **Renderer Process**: index.html - user interface
-- **Communication**: IPC between main and renderer processes
+The Bongo Cat compatibility contract (forbidden keys, batch order, timings) is documented in [`AGENTS.md`](AGENTS.md) and pinned by tests.
 
 ## License
 

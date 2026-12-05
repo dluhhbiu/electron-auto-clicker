@@ -1,224 +1,74 @@
-# Agent Guidelines for Clicker App
+# Agent Guidelines for Clicker App (Rust)
 
 ## Project Overview
 
-Electron-based auto-clicker using PowerShell SendInput API. Two processes:
+Single-process Windows auto-clicker in Rust: egui/eframe (glow backend) UI + WinAPI input synthesis (`SendInput`) via the `windows` crate. **Windows-only** — cross-compiled from Linux/WSL to `x86_64-pc-windows-gnu` (mingw-w64). Companion app for the Bongo Cat game.
 
-- **Main Process** (`main.js`): Spawns PowerShell scripts, manages IPC
-- **Renderer Process** (`index.html`): UI, displays logs, sends commands
-
-**Features**: Mouse-only mode (~30ms/click), hybrid mode (click + configurable key set, 84 keys by default, in 4 SendInput batches with pre-allocated INPUT arrays), and mouse move with click (moves cursor through coordinates and clicks at each point, button disabled until coordinates are added). The renderer has a "Keys in cycle" toggle grid: every key can be enabled/disabled (defaults: F and R off — they break Bongo Cat), the choice persists in localStorage and is sent per-run via the `excludedKeys` IPC field; the grid locks and collapses while a run is active (changes apply from the next run). Menu bar removed. All keys and processes are released on app close.
+Two processes never exist: the old Electron + PowerShell architecture is gone. Everything runs in one exe with worker threads.
 
 ## Validation Rules (CRITICAL)
 
-Before declaring task complete, ALWAYS run:
+Before declaring any task complete, ALWAYS run:
 
 ```bash
-node --check main.js        # Check syntax
-npm run lint                # Must pass with no errors
-npm run format:check        # Optional format check (read-only)
+cargo fmt --check
+cargo test --lib        # host-testable suite (pure logic + invariants)
+cargo clippy --lib -- -D warnings
+cargo check --target x86_64-pc-windows-gnu
+cargo clippy --target x86_64-pc-windows-gnu --lib -- -D warnings
 ```
 
-Never mark complete if lint/syntax errors exist. Fix first, then report success. Exception: Non-code tasks (docs, git ops).
+Never mark complete if any fails.
 
-**CRITICAL: ESLint Configuration** - NEVER modify `.eslintrc.js` without explicit user permission. Linting rules are project configuration and must not be changed automatically.
-
----
+- Plain `cargo test` on Linux fails **by design**: `src/main.rs` carries a `compile_error!` gate (non-Windows targets are not supported). Always use `cargo test --lib`.
+- `src/app.rs`, `src/runner.rs`, `src/input/*`, `src/log.rs` are `#[cfg(windows)]`-gated — the host test suite does not exercise them; their correctness gate is the windows-target check plus the manual parity checklist (`docs/parity-checklist.md`).
 
 ## Commands
 
 ```bash
-npm start                   # Run app in dev mode
-npm run build-win           # Full build: Windows .exe + runtime (работает из Linux)
-npm run rebuild-asar        # Quick rebuild: только перепаковка кода в app.asar
-npm run lint                # Check for errors
-npm run lint:fix            # Auto-fix errors
-npm run format              # Format all files (writes)
-npm run format:check        # Check formatting (read-only, used by CI)
-npm test                    # Run unit tests (node --test)
+cargo test --lib
+cargo fmt --check
+cargo clippy --lib -- -D warnings
+cargo check --target x86_64-pc-windows-gnu
+cargo build --release --target x86_64-pc-windows-gnu
 ```
 
-**Testing**: Pure coordinate logic (renderer UI helpers + main-process IPC
-validation via `sanitizeCoordinates`) lives in `lib/coordinates.js` and is
-covered by `test/coordinates.test.js` via the built-in `node --test` runner (no
-extra deps; CI runs it too). The hybrid clicker key set lives in
-`lib/hybrid-keys.js`; `test/hybrid-keys.test.js` asserts no key from
-`FORBIDDEN_KEYS` can creep back into it. Electron-specific main/renderer flows are still
-untested — consider electron-mock / Playwright if expanding coverage.
+Release artifact: `target/x86_64-pc-windows-gnu/release/ClickerApp.exe` → refresh the copy in `dist-rust/` (gitignored) and the build-facts block in `docs/parity-checklist.md` after every code change.
 
----
+CI (`.github/workflows/rust.yml`) runs the same set on ubuntu-latest with the pinned toolchain (`.tool-versions`, currently rust 1.100.1).
 
-## Windows Build
+## Architecture
 
-### Полная сборка (первый раз или после обновления Electron)
+- **Pure modules** (host-tested): `keys.rs` (key universe + invariants), `coords.rs` (parseInt quirks + sanitization), `i18n.rs` (6 languages), `settings.rs` (`config.json` restore semantics)
+- **Input** (`src/input/`, `#[cfg(windows)]`): `primitives.rs` (hybrid batch composition + SendInput / mouse_event / release-all), `clicker.rs`, `mover.rs`, `capture.rs` (click-to-coordinates, gen-filtered supersession), `hotkey.rs` (global ESC, registered only while a run is live)
+- **Runner** (`runner.rs`): modes on worker threads, cooperative stop flags (`slice_sleep`, ≤20 ms steps, so stops are prompt), exactly-once final `AppEvent` per run (`Complete`/`Stopped` via `stopped_sent` CAS), `release_all_keys` only on stop paths, mover coupling (clicker modes with coordinates also patrol the cursor, no clicks)
+- **UI** (`app.rs`): egui light theme, embedded font subsets (`fonts/*.ttf`), event pump, `on_exit` = stop → bounded wait → release
+- **Log** (`log.rs`): `%LOCALAPPDATA%\ClickerApp\clicker.log`, errors swallowed (logging must never kill the clicker)
+- **Settings** (`settings.rs`): `%LOCALAPPDATA%\ClickerApp\config.json` via `dirs::data_local_dir()`; restore semantics: absent/corrupt → defaults ([F, R] + en); explicit `[]` → press everything; universe-filtered, first-occurrence dedup. No migration from the old Electron localStorage.
 
-```bash
-npm run build-win           # Создаёт dist/win-unpacked/ с ClickerApp.exe и runtime
-```
+**Exactly-once is load-bearing**: any new run path must keep one final event per run and keep `release_all_keys` exclusive to stop paths.
 
-Работает из Linux. Ошибка про Wine/иконку в конце — **некритична**, сборка готова. **Wine устанавливать НЕ нужно** — ошибка означает лишь то, что не удалось обновить иконку exe-файла, сам билд полностью рабочий. Создаёт `dist/win-unpacked/ClickerApp.exe` (~213 МБ) с bundled Electron runtime.
+## Bongo Cat Contract (CRITICAL — breaking this breaks the game)
 
-### Быстрая пересборка (после изменений в коде)
+- `HYBRID_KEYS` = 84 keys; `ALL_KEYS` = 86 = `HYBRID_KEYS` + F (0x46) + R (0x52). F and R are excluded **by default** (Bongo Cat issues #2/#7) but the user may re-enable them via the grid.
+- **F1–F12 (0x70–0x7B) are outside the key universe forever** — no code path can ever add them. `FORBIDDEN_KEYS` tests pin this.
+- Hybrid cycle (byte-exact, never reorder): press(mouse + keys) → Sleep(15) → release → Sleep(10) → press(Shift + alpha) → Sleep(15) → release(alpha, **Shift last**) → Sleep(10). Plain `thread::sleep`s — never slice, never "optimize".
+- Mouse-only cadence: **31 ms down / 16 ms up** — replicates .NET sleep quantization of the legacy `Sleep(20)/Sleep(10)` (Rust high-resolution sleeps at the literal values alias in the game and drop ~94% of registered clicks). NEVER change back to 20/10.
+- Timed modes: exactly 10 seconds.
 
-```bash
-npm run rebuild-asar        # Перепаковывает main.js, index.html, lib/ и т.д. в app.asar
-```
+## Fonts
 
-Используй это после правок кода — не нужна полная пересборка, только обновление `dist/win-unpacked/resources/app.asar`.
+`fonts/charset.txt` + three glyph subsets (`latin/sc/kr`) are committed; regenerate with `tools/make-font-subsets.py` (requires fonttools). The coverage test fails the build if any translation character is missing from the charset — adding UI strings in a new language REQUIRES regenerating the subsets.
 
-**ВАЖНО**: После любых изменений в коде всегда запускай `npm run rebuild-asar` перед тестированием .exe.
+## Testing
 
----
+74 host tests pin: FORBIDDEN_KEYS ∩ HYBRID_KEYS = ∅, `KEY_NAMES` bijection over ALL_KEYS, `effective_keys` semantics, coordinate legacy quirks (`.NET`-style parseInt, interval floor 10), settings restore rules, hybrid batch composition (Shift last in release2), font coverage. Porting anything back to JS literals without re-checking the JS source is forbidden — the JS sources are deleted; the Rust tests ARE the contract now.
 
-## Code Style
+## Git & Release
 
-**Module System**: CommonJS (require/module.exports), `"type": "commonjs"` in package.json
+- NEVER commit or push without explicit owner permission.
+- Release flow: build release exe → refresh `dist-rust/` copy + `docs/parity-checklist.md` build facts → owner runs the parity checklist on real Windows → publish via `gh release create` with notes from `docs/release-notes-2.0.0-draft.md` (substitute the measured RAM), only on the owner's order.
 
-```javascript
-const { app, BrowserWindow } = require("electron");
-const path = require("path");
-```
+## Debugging
 
-**Formatting** (ESLint + Prettier):
-
-- Double quotes, 2-space indentation, trailing commas (es5)
-- No console warnings, unused vars prefix with `_`
-- Max line width: 100
-
-**Naming**:
-
-- Files: `kebab-case`, Classes: `PascalCase`
-- Variables: `camelCase`, Constants: `UPPER_SNAKE_CASE`
-- Functions: verb-first (`createWindow()`, `spawnPowerShell()`)
-- IPC channels: action verbs (`start-clicker`, not `clicker`)
-
----
-
-## IPC Communication
-
-**Patterns**:
-
-- Main→Renderer: `mainWindow.webContents.send('channel', data)`
-- Renderer→Main: `ipcRenderer.send('channel', data)`
-- Reply: `event.reply('channel', data)`
-
-**Available channels**:
-
-| Direction     | Channel                         | Purpose                     |
-| ------------- | ------------------------------- | --------------------------- |
-| Renderer→Main | `start-clicker`                 | Start mouse-only 10s        |
-| Renderer→Main | `start-clicker-infinite`        | Start mouse-only until ESC  |
-| Renderer→Main | `start-hybrid-clicker`          | Start hybrid 10s            |
-| Renderer→Main | `start-hybrid-clicker-infinite` | Start hybrid until ESC      |
-| Renderer→Main | `start-moving-mouse`            | Start mouse move with click |
-| Renderer→Main | `stop-clicker`                  | Stop active process         |
-| Main→Renderer | `log`                           | Main process logs           |
-| Main→Renderer | `ps-output`                     | PowerShell stdout           |
-| Main→Renderer | `ps-error`                      | PowerShell stderr           |
-| Main→Renderer | `clicker-complete`              | Success notification        |
-| Main→Renderer | `clicker-error`                 | Error with message          |
-| Main→Renderer | `clicker-stopped`               | Stop notification           |
-
----
-
-## Process Architecture
-
-**Main Process** (`main.js`):
-
-- Handle OS ops via `child_process.spawn()`
-- Manage PowerShell scripts in temp directory
-- Send logs/messages to the renderer via the `sendToRenderer(channel, ...args)` helper (guards against a destroyed window); avoid calling `mainWindow.webContents.send()` directly
-
-**Renderer Process** (inline script in `index.html`):
-
-- Handle UI interactions via `ipcRenderer`
-- Display logs, never run child processes
-
----
-
-## File & Process Management
-
-**Temporary files**: Use `os.tmpdir()`, clean up in `close` handler
-
-```javascript
-const scriptPath = path.join(os.tmpdir(), "script.ps1");
-fs.writeFileSync(scriptPath, code);
-const ps = spawn("powershell", ["-ExecutionPolicy", "Bypass", "-File", scriptPath], {
-  windowsHide: true,
-});
-ps.on("close", () => {
-  try {
-    fs.unlinkSync(scriptPath);
-  } catch {
-    // temp file already gone — no-empty requires a comment, не пустой блок
-  }
-});
-```
-
-**Child process**: Prefer `spawn()` over `exec()`, handle all events: `close`, `error`, `stdout`, `stderr`
-
-**Error handling**: Wrap risky IPC ops in try-catch, send errors to renderer
-
-```javascript
-try {
-  // risky operation
-} catch (err) {
-  event.reply("clicker-error", err.message);
-}
-```
-
----
-
-## PowerShell Scripts
-
-Embed as template strings, use heredoc for multi-line C#, include `Write-Output` for logging.
-
-**Hybrid clicker pattern** (C# inside PowerShell):
-
-```csharp
-[DllImport("user32.dll", SetLastError = true)]
-public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
-// SENDINPUT_TYPES constant in main.js defines INPUT/KEYBDINPUT/MOUSEINPUT structs
-// Pre-allocated arrays: batch1Press, batch1Release, batch2Press, batch2Release
-
-// Uses SendInput API with pre-allocated INPUT[] arrays (4 small batches):
-// batch1Press (mouse+keys), batch1Release, batch2Press (shift+alpha), batch2Release
-// Each batch sent via single SendInput call, Sleep(15)/Sleep(10) between batches
-// Default: 110 actions/cycle (1 click + 84 keys + shift + 24 alpha) — varies with
-// the user's exclusion list. Scripts are built per run by buildHybrid*Script():
-// the effective set comes from effectiveKeys(excludedKeys) in lib/hybrid-keys.js.
-// Key universe = ALL_KEYS (86 codes) = HYBRID_KEYS (84, the default set) + F + R.
-// F and R are excluded by DEFAULT (they break Bongo Cat, issues #2/#7) but the
-// user may re-enable them via the toggle grid — their presence in ALL_KEYS is
-// deliberate. HYBRID_KEYS itself must still never contain a FORBIDDEN_KEYS
-// entry, asserted by test/hybrid-keys.test.js:
-// NEVER add F1-F12 (0x70-0x7B) — they break the game (hard ban, see below)
-```
-
----
-
-## Configuration & Security
-
-**BrowserWindow**: `nodeIntegration: false, contextIsolation: true`, with `preload.js`
-exposing a narrow `window.electronAPI` (via `contextBridge`) for IPC and the
-`lib/coordinates.js` / `lib/hybrid-keys.js` helpers. The renderer must never call
-`require()` or touch `ipcRenderer` directly.
-
-**Security warnings**:
-
-- Never shell-escape user input
-- Validate all IPC data
-- Keep `window.electronAPI` narrowly scoped: expose only the specific operations the
-  UI needs, never raw `ipcRenderer` or `require`
-
-**Git**: Never commit `dist/`, `node_modules/`, `*.exe`, `*.log`, `*.asar`
-
-**ESLint Configuration**: NEVER modify `.eslintrc.js` without explicit user permission. Linting rules are project configuration and must not be changed automatically.
-
-**CRITICAL: Git operations**: NEVER commit or push without explicit user permission. Always ask before running `git commit` or `git push`.
-
-**CRITICAL: F1-F12 keys**: NEVER add F1-F12 keys (0x70-0x7B) to the hybrid clicker. They break the game (Bongo Cat). This is a hard ban. They are outside ALL_KEYS on purpose — keep it that way.
-
-**F/R keys**: F (0x46) and R (0x52) are NOT hard-banned anymore — they are default-excluded (Bongo Cat issues #2/#7) and user-toggleable via the "Keys in cycle" grid. Keep them out of `HYBRID_KEYS` (the default set) and out of `DEFAULT_EXCLUDED_CODES`' complement — i.e. the default behavior must always exclude them.
-
-**Debugging**: Main process logs go to renderer via `mainWindow.webContents.send("log", msg)`. DevTools: `Ctrl+Shift+I`
+Logs go to `%LOCALAPPDATA%\ClickerApp\clicker.log` (timestamped, append). There is no console — `windows_subsystem = "windows"` is set; don't `println!`/`eprintln!` for diagnostics, use `crate::log::log`.

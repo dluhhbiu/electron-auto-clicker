@@ -18,13 +18,13 @@ ClickerApp 2.0.0 is a ground-up rewrite of the auto clicker from Electron/PowerS
 - A technical log is written to `%LOCALAPPDATA%\ClickerApp\clicker.log`
 - Coordinate numbers on scaled (125–150% DPI) screens may differ from 1.x — clicks still land on the captured points
 
+### 🚀 Usage
+Download `ClickerApp.2.0.0.exe` and run — no installation needed.
+
 ### 🔧 Requirements
 - Windows 10 or higher
 - OpenGL 2.0+ (will not start over RDP / VMs without GL)
 - No admin rights required
-
-### 🚀 Usage
-Download `ClickerApp.2.0.0.exe` and run — no installation needed.
 
 ---
 **Download**: Run the `.exe` file directly, no extraction needed.
